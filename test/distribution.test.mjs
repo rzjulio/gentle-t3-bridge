@@ -298,9 +298,17 @@ test("uninstall removes only the confirmed managed installation and its shortcut
     const rename = fs.renameSync;
     let moved;
     fs.renameSync = (from, to) => {
-      if (from === ${JSON.stringify(root)}) moved = to;
-      if (to === fs.realpathSync.native(${JSON.stringify(f.settings)})) fs.unlinkSync(join(moved, "profile"));
-      return rename(from, to);
+      const result = rename(from, to);
+      if (from === ${JSON.stringify(root)}) moved = fs.realpathSync.native(to);
+      return result;
+    };
+    const chdir = process.chdir;
+    process.chdir = dir => {
+      if (moved && dir.startsWith(moved + "/")) {
+        fs.unlinkSync(join(moved, "profile"));
+        process.chdir = chdir;
+      }
+      chdir(dir);
     };
     syncBuiltinESMExports();
   `);
@@ -333,13 +341,18 @@ test("uninstall never follows a directory replaced by a symlink after staging", 
     const rename = fs.renameSync;
     let moved;
     fs.renameSync = (from, to) => {
-      if (from === ${JSON.stringify(f.root)}) moved = to;
-      if (to === fs.realpathSync.native(${JSON.stringify(f.settings)})) {
-        const nested = join(moved, "extension/src");
-        rename(nested, join(dirname(moved), "saved-src"));
-        fs.symlinkSync(${JSON.stringify(outside)}, nested);
+      const result = rename(from, to);
+      if (from === ${JSON.stringify(f.root)}) moved = fs.realpathSync.native(to);
+      return result;
+    };
+    const chdir = process.chdir;
+    process.chdir = dir => {
+      if (moved && dir === join(moved, "extension/src")) {
+        rename(dir, join(dirname(moved), "saved-src"));
+        fs.symlinkSync(${JSON.stringify(outside)}, dir);
+        process.chdir = chdir;
       }
-      return rename(from, to);
+      chdir(dir);
     };
     syncBuiltinESMExports();
   `);
@@ -351,6 +364,42 @@ test("uninstall never follows a directory replaced by a symlink after staging", 
   assert.match(result.stderr, /cleanup directory changed/i);
   assert.equal(readFileSync(protectedFile, "utf8"), "outside contents");
   assert.deepEqual(JSON.parse(readFileSync(f.settings, "utf8")), f.baseline);
+});
+
+test("interrupted uninstall never leaves T3 pointing to a missing launcher", t => {
+  const f = fixture(t);
+  const setup = install(f);
+  assert.equal(setup.status, 0, setup.stderr);
+  const cli = join(f.root, "bin/gentle-t3");
+  const routes = readFileSync(join(f.root, "routes.tsv"), "utf8");
+  const hook = join(dirname(f.root), "interrupt-uninstall.mjs");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      const result = rename(from, to);
+      if (from === ${JSON.stringify(f.root)} || to === fs.realpathSync.native(${JSON.stringify(f.settings)})) {
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+  `);
+  const interrupted = spawnSync(cli, ["uninstall", "--yes"], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${JSON.stringify(hook)}` }, encoding: "utf8",
+  });
+  assert.equal(interrupted.signal, "SIGKILL");
+  assert.equal(interrupted.stdout, "");
+  assert.equal(interrupted.stderr, "");
+  assert.deepEqual(JSON.parse(readFileSync(f.settings, "utf8")), f.baseline);
+  assert.equal(readFileSync(join(f.root, "routes.tsv"), "utf8"), routes);
+  const retry = spawnSync(cli, ["uninstall", "--yes"], { encoding: "utf8" });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(retry.stdout, "Uninstalled Gentle T3 Bridge.\n");
+  assert.equal(retry.stderr, "");
+  assert.deepEqual(JSON.parse(readFileSync(f.settings, "utf8")), f.baseline);
+  assert.equal(existsSync(f.root), false);
 });
 
 test("installer refuses an unmanaged provider collision without changing settings", t => {

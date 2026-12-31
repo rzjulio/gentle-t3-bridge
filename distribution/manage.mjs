@@ -483,27 +483,41 @@ async function uninstall(root, args, t3Override) {
     if (present && !isDeepStrictEqual(data.providerInstances[providerId], managed.provider)) {
       fail("The T3 provider no longer matches this managed installation. Nothing removed.");
     }
-    const stage = realpathSync.native(mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-")));
-    const moved = join(stage, "bridge");
-    let contents;
+    // An interruption before moving the root leaves the installed command available to retry.
+    // Once the root can move, T3 must no longer reference its launcher.
+    const mode = lstatSync(managed.settings).mode & 0o777;
+    let detached;
+    if (present) {
+      delete data.providerInstances[providerId];
+      detached = JSON.stringify(data, null, 2) + "\n";
+      atomic(managed.settings, detached, raw, mode, assertOwned);
+    }
+    let stage, moved, contents, staged = false;
     try {
+      stage = realpathSync.native(mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-")));
+      moved = join(stage, "bridge");
       assertOwned();
       process.chdir(dirname(stage));
       renameSync(root, moved);
+      staged = true;
+      contents = verifyUninstallFiles(moved, managed);
+    } catch (error) {
       try {
-        contents = verifyUninstallFiles(moved, managed);
-        if (present) {
-          delete data.providerInstances[providerId];
-          atomic(managed.settings, JSON.stringify(data, null, 2) + "\n", raw,
-            lstatSync(managed.settings).mode & 0o777, assertOwned);
+        if (staged) {
+          if (lstatSync(root, { throwIfNoEntry: false })) fail("Cannot restore the bridge: its original path is occupied.");
+          renameSync(moved, root);
+          staged = false;
         }
-      } catch (error) {
-        if (lstatSync(root, { throwIfNoEntry: false })) fail("Settings were not changed; the bridge files remain at " + moved + ": " + error.message);
-        renameSync(moved, root);
-        throw error;
+        if (detached !== undefined) {
+          regular(join(root, launcherFile));
+          atomic(managed.settings, raw, detached, mode, assertOwned);
+        }
+      } catch (rollback) {
+        fail(error.message + " Rollback failed: " + rollback.message + " Check the bridge files at " + (staged ? moved : root) + ".");
       }
+      throw error;
     } finally {
-      if (!existsSync(moved)) rmdirSync(stage);
+      if (stage && !staged) rmdirSync(stage);
     }
     try {
       if (!windows && root === defaultRoot) {

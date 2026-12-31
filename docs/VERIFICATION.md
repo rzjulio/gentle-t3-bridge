@@ -101,6 +101,8 @@ The offline suite for this installation initially exposed a test-only macOS file
 
 - The staged-file regression injects an unexpected file during rename and verifies that it is restored. Two additional focused probes replace a staged directory with a symlink or remove a managed file before cleanup. Both failed against the previous cleanup and passed with directory identity checks and relative deletion: the external file is preserved, and an already-missing managed file does not stop cleanup. The full macOS installer suite then passed 26 tests; Rust (7), offline Pi (15), the quick installer, and the v0.1.3 archive checksum passed as well.
 
+- A focused interruption fixture kills the uninstaller immediately after its first durable rename. Before the ordering fix, T3 still referenced the already-moved launcher. After the fix, only the bridge provider was gone, the original CLI and profiles were still present, and a retry finished the uninstall. The other focused uninstall tests also passed with the rollback and staged-file guards in place.
+
 ### v0.1.1 release baseline
 
 - `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.
