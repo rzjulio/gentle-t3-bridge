@@ -36,14 +36,23 @@ The initial nested test failed before the test extension existed. The first nati
 
 The approved contract is an explicit Pi tool with a dependency-free Rust route resolver. The bridge snapshots the operator's profile, verifies tool origin and callable exposure, validates the exact instance, model, pinned driver and typed options against the capability catalog, then invokes T3 once in bounded wait mode. It retains request IDs and receipts in the current Pi session without storing task text in those receipts. It passes through the native result and continuation. T3 still owns current state, delivery, approval, and cancellation. No background daemon or per-message capability probe is added; resource use has not been benchmarked.
 
-- `cargo test --locked --offline`: six resolver tests passed, including legacy configuration, exact profile selection, and malformed or duplicate configuration rejection.
+- `cargo test --locked --offline`: seven Rust tests passed in the v0.1.1 macOS build, including legacy configuration, exact profile selection, and malformed or duplicate configuration rejection.
 - `npm test` with the paths above: fourteen tests passed on real Pi 1.12.0 / Gentle Shell 5.7.1 with a T3 contract double. New coverage includes mismatched receipts and missing execution evidence, pending approval and child work, wait expiry, abort signal propagation without pretending to cancel the child, session isolation and resume, and parallel sessions with different profile selections. The double rejects a missing model, wrong driver, and wrong option type before launch.
-- `PI_BIN=/path/to/pi GENTLE_PACKAGE_DIR=/path/to/node_modules/gentle-pi T3_BIN=/path/to/t3 sh test/package-smoke.sh`: passed a dependency-free Cargo install and same-version reinstall, local npm archive contents check, integration with the packed extension and installed executable against real isolated T3 Code 0.1.18, and Cargo removal. The extension-off control independently proves ordinary Gentle behavior. This is not a cross-version upgrade or release.
-- The installed toolchain did not have rustfmt; it was not downloaded. The repo has no initial Git commit, so there is no baseline commit for a differential worktree. The existing Rust output/exit contracts and native Gentle tools remain covered by regression tests.
+- `test/t3-smoke.sh` covers the supported release archive: first install, unchanged settings on reinstall, model route selection, and one real T3 child through the installed provider. See the command below.
+
+### Run the real T3 archive smoke
+
+Build and extract the macOS archive first. Use the matching installed offline Pi/Gentle dependencies above, not a live account:
+
+```sh
+PI_BIN=/path/to/pi GENTLE_PACKAGE_DIR=/path/to/node_modules/gentle-pi \
+T3_BIN=/path/to/t3 GENTLE_T3_DISTRIBUTION_BUNDLE=/path/to/extracted/archive \
+sh test/t3-smoke.sh
+```
 
 The first real delegation exposed two harness issues: T3 can wrap the prompt and its Pi adapter reads streamed text, not only the final message. The fixture now checks the parent and child independently. Actual Pi tool validation also rejects `target.options: []` even though the server accepts arrays; the adapter sends an object and the double enforces this contract.
 
-The smoke harness creates and removes its own T3 and Pi state, enabling only Pi in the disposable settings. Its sandbox allows loopback, not external IP traffic. It verifies the real same-provider path with a versioned profile; the earlier live probe below verifies Antigravity cross-provider selection with the previous route format. The natural-language Codex case below was verified separately. Live approval/cancellation and runtime compatibility beyond the pinned combination remain unverified.
+The smoke harness creates and removes its own T3 and Pi state, registering the packaged Gentle Shell provider in disposable settings. Its sandbox allows loopback, not external IP traffic. It verifies the real same-provider path with a versioned profile; the earlier live probe below verifies Antigravity cross-provider selection with the previous route format. The natural-language Codex case below was verified separately. Live approval/cancellation and runtime compatibility beyond the pinned combination remain unverified.
 
 ### Live cross-provider probe
 
@@ -69,10 +78,10 @@ The offline suite for this installation initially exposed a test-only macOS file
 ## Installer and model CLI
 
 - `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.
-- `GENTLE_T3_BRIDGE_BIN=/absolute/path/to/gentle-t3-bridge node --test test/distribution.test.mjs`: 18 tests passed. They cover registration and CLI routes, ownership locking and recovery, malformed settings and paths, a controlled fresh-publication/recovery overlap, prerequisites, and preservation of unrelated settings.
+- `GENTLE_T3_BRIDGE_BIN=/absolute/path/to/gentle-t3-bridge node --test test/distribution.test.mjs`: 20 tests passed in the v0.1.1 macOS build. They cover registration and CLI routes, ownership locking and recovery, malformed settings and paths, a controlled fresh-publication/recovery overlap, prerequisites, and preservation of unrelated settings.
 - The real installed Gentle Shell completed the archive's read-only preflight with no Rust on PATH and a disposable T3 settings file. No existing providers were changed.
 - The **archive installer itself** registered a provider in a disposable T3 0.1.18 with real Pi 1.12.0 and Gentle Shell 5.7.1. Only authentication and the model were synthetic. The installed CLI changed the target role, Gentle discovered its native role, and a real T3 child returned its nonce to the parent. No live account request or provider setting was changed in the user's T3.
-- Existing managed installations are detected without overwriting routes; updates across release versions are not implemented. At that checkpoint only the local Apple Silicon artifact had been tested; no native review receipt was available. Windows x64 now has a separate CI build and isolated archive test. Linux and Intel Mac are not packaged.
+- Existing managed installations are detected without overwriting routes; updates across release versions are not implemented. The v0.1.1 Windows x64 build and isolated archive test passed in GitHub Actions; this is not a live Windows provider test. Linux and Intel Mac are not packaged.
 
 ## Prior evidence
 

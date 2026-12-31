@@ -6,18 +6,27 @@ Use Gentle Shell as a **T3 Code** provider, keep Codex as the parent agent, and 
 
 **Requirements:** macOS on Apple Silicon or Windows x64, the native Gentle Shell CLI signed into Codex, and T3 Code with its Antigravity instance enabled and signed in. Quit T3 before running the installer.
 
-Download just the script for your platform from [GitHub Releases](https://github.com/rzjulio/gentle-t3-bridge/releases/latest). If the repository is private, sign in to GitHub to download it. If a release doesn't list these scripts, it predates the quick installer.
+Paste one command. The [published installer](https://github.com/rzjulio/gentle-t3-bridge/releases/latest) does the rest. No GitHub login, GitHub CLI, or manual download is needed.
 
-| Platform | Download | Run from the download folder |
-| --- | --- | --- |
-| macOS (Apple Silicon) | [install-macos.sh](https://github.com/rzjulio/gentle-t3-bridge/releases/latest/download/install-macos.sh) | `sh install-macos.sh` |
-| Windows (x64) | [install-windows.ps1](https://github.com/rzjulio/gentle-t3-bridge/releases/latest/download/install-windows.ps1) | `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1` |
+### macOS (Apple Silicon)
 
-The Windows execution-policy flag applies only to that PowerShell process. Each script contains the matching archive and its SHA-256 checksum. It verifies the archive before extraction, runs the bundled installer, and removes temporary files. It makes no further GitHub downloads. You do not need Rust, Cargo, or a separate Node installation.
+```sh
+(set -o pipefail; curl -fsSL https://github.com/rzjulio/gentle-t3-bridge/releases/latest/download/install-macos.sh | sh)
+```
+
+### Windows (x64)
+
+Run in PowerShell:
+
+```powershell
+powershell.exe -NoProfile -Command "irm https://github.com/rzjulio/gentle-t3-bridge/releases/latest/download/install-windows.ps1 | iex"
+```
+
+Each script contains the matching archive and its SHA-256 checksum. It checks the archive before extraction, runs the bundled installer, and removes temporary files. You do not need Rust, Cargo, or a separate Node installation.
 
 The bundled installer checks the existing Codex login without printing or copying credentials, discovers the bundled Node and Pi, installs the bridge, and registers the **Gentle Shell** provider in T3. It preserves unrelated settings, uses T3's ownership lock, and does not overwrite an unmanaged provider with the same ID. Reinstalling an existing managed copy does not change its routes or upgrade it. The installer does not sign you in or run a paid Antigravity test.
 
-Reopen T3 and select **Gentle Shell** for a new thread. The default parent is `openai-codex/gpt-6.2-sol`. If that model is unavailable, pass an exact available Codex ID using `--parent-model` on macOS or `-ParentModel` on Windows. Non-default T3 homes use `--t3-home` or `-T3Home`; to preview registration, add `--dry-run` or `-DryRun`.
+Reopen T3 and select **Gentle Shell** for a new thread. The default parent is `openai-codex/gpt-6.2-sol`. For a custom install, save the release script and pass options when running it: `--parent-model`, `--t3-home`, or `--dry-run` on macOS; `-ParentModel`, `-T3Home`, or `-DryRun` on Windows.
 
 ## How the bridge works
 
@@ -63,5 +72,3 @@ The CLI maintains `routes.tsv` and a separate active-profile file in the bridge 
 The [workflow](.github/workflows/installer.yml) builds and tests macOS Apple Silicon and Windows x64 packages. Branch and pull-request builds upload temporary Actions artifacts only. For a pushed `v<version>` tag that matches `Cargo.toml`, the **release** job waits for both builds, downloads their artifacts, and creates one GitHub Release containing the two quick installers, two platform archives, and two SHA-256 files. It does not rebuild or install anything on a user's computer.
 
 Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**. To uninstall, remove the managed **Gentle Shell** provider in T3, then remove the bridge's dedicated `~/.local/share/gentle-t3` or `%LOCALAPPDATA%\gentle-t3` directory if you no longer need its routes. Do not remove the Gentle Shell agent home.
-
-See [verification commands and limits](docs/VERIFICATION.md#explicit-bridge-verification).
