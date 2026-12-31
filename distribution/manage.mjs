@@ -257,7 +257,9 @@ function modelCommand(root, shortcutInstalled) {
   const fallback = userCommand(root, ["models", "tui"]);
   if (!shortcutInstalled) return fallback;
   const current = findModelCommand();
-  if (current) return current === realpathSync.native(join(root, cliFile)) ? "gentle-t3" : fallback;
+  if (current) {
+    return current === realpathSync.native(join(root, cliFile)) ? "gentle-t3\nFull command: " + fallback : fallback;
+  }
   return fallback + '\nTo enable gentle-t3 in this terminal, run: export PATH="$PATH:$HOME/.local/bin"';
 }
 

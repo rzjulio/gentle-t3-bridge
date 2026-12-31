@@ -151,7 +151,13 @@ test("default macOS install exposes bare gentle-t3, without overwriting an exist
   const installed = setup();
   assert.equal(installed.status, 0, installed.stderr);
   assert.equal(installed.stderr, "");
-  assert.match(installed.stdout, /Configure models: gentle-t3\n$/);
+  const fallback = `Full command: '${join(f.root, "bin/gentle-t3")}' models tui`;
+  assert.equal(installed.stdout, `Installed and registered Gentle Shell in T3.\nConfigure models: gentle-t3\n${fallback}\n`);
+  const printed = installed.stdout.split("\n").find(line => line.startsWith("Full command: ")).slice("Full command: ".length);
+  const bypass = spawnSync("/bin/zsh", ["-f", "-c", `function gentle-t3 { print wrong-command; }; ${printed}`], { env, encoding: "utf8" });
+  assert.equal(bypass.status, 1, bypass.stderr);
+  assert.equal(bypass.stdout, "");
+  assert.match(bypass.stderr, /interactive terminal/);
   const command = spawnSync("gentle-t3", ["models", "check", "gentle-ai-verify"], { env, encoding: "utf8" });
   assert.equal(command.status, 0, command.stderr);
   assert.equal(command.stdout, "antigravity\tgemini-4-neon\tantigravity\n");
@@ -169,7 +175,7 @@ test("default macOS install exposes bare gentle-t3, without overwriting an exist
   const reinstall = setup();
   assert.equal(reinstall.status, 0, reinstall.stderr);
   assert.equal(reinstall.stderr, "");
-  assert.equal(reinstall.stdout, "Gentle Shell is already registered. Configure routes with gentle-t3\n");
+  assert.equal(reinstall.stdout, `Gentle Shell is already registered. Configure routes with gentle-t3\n${fallback}\n`);
   rmSync(link);
   writeFileSync(link, "existing command\n", { mode: 0o700 });
   const collision = setup();
