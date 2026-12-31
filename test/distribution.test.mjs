@@ -291,7 +291,22 @@ test("uninstall removes only the confirmed managed installation and its shortcut
   refuse(raced, /unexpected install entry: late-user-file/i);
   assert.equal(readFileSync(join(root, "late-user-file"), "utf8"), "keep");
   rmSync(join(root, "late-user-file"));
-  const result = cli("uninstall", "--yes");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { join } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.renameSync;
+    let moved;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(root)}) moved = to;
+      if (to === fs.realpathSync.native(${JSON.stringify(f.settings)})) fs.unlinkSync(join(moved, "profile"));
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = spawnSync("gentle-t3", ["uninstall", "--yes"], {
+    env: { ...env, NODE_OPTIONS: `--import=${JSON.stringify(hook)}` }, encoding: "utf8",
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Uninstalled Gentle T3 Bridge.\n");
   assert.equal(result.stderr, "");
@@ -300,6 +315,42 @@ test("uninstall removes only the confirmed managed installation and its shortcut
   assert.equal(existsSync(join(bin, "gentle-t3")), false);
   assert.equal(existsSync(join(f.t3, "userdata/server-owner.sqlite")), true);
   assert.equal(existsSync(join(home, "agent")), true);
+});
+
+test("uninstall never follows a directory replaced by a symlink after staging", t => {
+  const f = fixture(t);
+  const setup = install(f);
+  assert.equal(setup.status, 0, setup.stderr);
+  const outside = join(dirname(f.root), "outside");
+  mkdirSync(outside);
+  const protectedFile = join(outside, "index.ts");
+  writeFileSync(protectedFile, "outside contents");
+  const hook = join(dirname(f.root), "replace-dir.mjs");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { dirname, join } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.renameSync;
+    let moved;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(f.root)}) moved = to;
+      if (to === fs.realpathSync.native(${JSON.stringify(f.settings)})) {
+        const nested = join(moved, "extension/src");
+        rename(nested, join(dirname(moved), "saved-src"));
+        fs.symlinkSync(${JSON.stringify(outside)}, nested);
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = spawnSync(join(f.root, "bin/gentle-t3"), ["uninstall", "--yes"], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${JSON.stringify(hook)}` }, encoding: "utf8",
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /cleanup directory changed/i);
+  assert.equal(readFileSync(protectedFile, "utf8"), "outside contents");
+  assert.deepEqual(JSON.parse(readFileSync(f.settings, "utf8")), f.baseline);
 });
 
 test("installer refuses an unmanaged provider collision without changing settings", t => {

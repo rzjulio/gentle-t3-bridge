@@ -99,6 +99,8 @@ The offline suite for this installation initially exposed a test-only macOS file
 - `node --test test/distribution.test.mjs` (with the resolver path set) passed 25 tests; `cargo test --locked --offline` passed 7, and the pinned offline Pi suite (`npm test`) passed 15. The quick-installer smoke and macOS archive build also passed. A temporary baseline comparison confirmed unchanged exit status, stdout, and stderr for install while T3 is active and for the invalid `models uninstall --yes` invocation. An initial comparison fixture used the symlinked Node path and was rejected; using the resolved Node executable passed the comparison.
 - `node --check test/windows-distribution.test.mjs` passed. The Windows uninstall fixture was updated but not executed on this macOS host. No live installations were removed.
 
+- The staged-file regression injects an unexpected file during rename and verifies that it is restored. Two additional focused probes replace a staged directory with a symlink or remove a managed file before cleanup. Both failed against the previous cleanup and passed with directory identity checks and relative deletion: the external file is preserved, and an already-missing managed file does not stop cleanup. The full macOS installer suite then passed 26 tests; Rust (7), offline Pi (15), the quick installer, and the v0.1.3 archive checksum passed as well.
+
 ### v0.1.1 release baseline
 
 - `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.

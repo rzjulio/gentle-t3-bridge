@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import {
   accessSync, chmodSync, copyFileSync, constants, existsSync, lstatSync, mkdirSync,
-  mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -414,20 +414,45 @@ function install(root, t3, args) {
 function verifyUninstallFiles(root, managed) {
   const allowed = new Set([...managedFiles, "installation.json", "roles.md", "profile", "routes.tsv", "models-lock.sqlite"]);
   const dirs = new Set(["bin", "lib", "extension", "extension/src"]);
-  const files = [], directories = [];
+  const directories = [];
   function check(dir, prefix = "") {
-    directories.push(dir);
+    const identity = lstatSync(dir, { bigint: true });
+    if (!identity.isDirectory()) fail("The install entry is not a managed directory: " + dir + ". Nothing removed.");
+    const files = [], children = [];
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const name = prefix + entry.name, path = join(dir, entry.name);
-      if (entry.isDirectory() && dirs.has(name)) check(path, name + "/");
-      else if (entry.isFile() && allowed.has(name)) files.push(path);
+      const name = prefix + entry.name;
+      if (entry.isDirectory() && dirs.has(name)) {
+        check(join(dir, entry.name), name + "/");
+        children.push(entry.name);
+      } else if (entry.isFile() && allowed.has(name)) files.push(entry.name);
       else fail("Unexpected install entry: " + name + ". Nothing removed.");
     }
+    directories.push({ dir, identity, files, children });
   }
-  if (!lstatSync(root).isDirectory()) fail("The install root is not a managed directory. Nothing removed.");
   check(root);
   if (managed.fingerprint !== fingerprint(root)) fail("Managed install files have changed. Nothing removed.");
-  return { files, directories };
+  return directories;
+}
+
+function unlessMissing(action) {
+  try { action(); } catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+
+function removeStagedFiles(directories) {
+  const original = process.cwd();
+  try {
+    for (const { dir, identity, files, children } of directories) {
+      // Pin the parent before using relative names: renames cannot redirect these unlinks.
+      try { process.chdir(dir); }
+      catch (error) { if (error.code === "ENOENT") continue; throw error; }
+      const actual = statSync(".", { bigint: true });
+      if (process.cwd() !== dir || actual.dev !== identity.dev || actual.ino !== identity.ino) {
+        fail("Cleanup directory changed: " + dir);
+      }
+      for (const name of files) unlessMissing(() => unlinkSync(name));
+      for (const name of children) unlessMissing(() => rmdirSync(name));
+    }
+  } finally { process.chdir(original); }
 }
 
 async function uninstall(root, args, t3Override) {
@@ -458,11 +483,12 @@ async function uninstall(root, args, t3Override) {
     if (present && !isDeepStrictEqual(data.providerInstances[providerId], managed.provider)) {
       fail("The T3 provider no longer matches this managed installation. Nothing removed.");
     }
-    const stage = mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-"));
+    const stage = realpathSync.native(mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-")));
     const moved = join(stage, "bridge");
     let contents;
     try {
       assertOwned();
+      process.chdir(dirname(stage));
       renameSync(root, moved);
       try {
         contents = verifyUninstallFiles(moved, managed);
@@ -485,8 +511,8 @@ async function uninstall(root, args, t3Override) {
         if (lstatSync(shortcut, { throwIfNoEntry: false })?.isSymbolicLink()
             && readlinkSync(shortcut) === join(root, cliFile)) unlinkSync(shortcut);
       }
-      for (const file of contents.files) unlinkSync(file);
-      for (const dir of contents.directories.reverse()) rmdirSync(dir);
+      removeStagedFiles(contents);
+      unlessMissing(() => rmdirSync(moved));
       rmdirSync(stage);
     } catch (error) {
       fail("The bridge is no longer registered; clean up remaining files at " + stage + ": " + error.message);
