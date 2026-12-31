@@ -43,6 +43,8 @@ The bridge must have its own repository and release cycle. Existing T3 providers
 
 | M8 — Windows x64 installer | Implemented; hosted verification pending | PowerShell bootstrap for stock Gentle Shell, native T3 Pi launcher, Windows ZIP and SHA-256. Both platform jobs gate the GitHub release. Local Rust launcher and macOS distribution regression tests passed. |
 
+| M9 — self-contained quick installers | macOS wrapper verified locally; Windows and hosted release pending | GitHub Actions use Node 24 actions. Each generated script embeds the tested archive and its checksum, so it needs no second download from a private repository. Both platform jobs still gate publication. |
+
 The earlier transport experiment is [background evidence](VERIFICATION.md#prior-evidence), not completion of M1 or M5. The original harness was temporary; there is no hidden implementation to recover.
 
 ## Where to look
