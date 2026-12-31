@@ -6,6 +6,7 @@ export default function (pi: ExtensionAPI) {
   const delegate = "mcp__t3-code__delegate_task";
   const schema = { type: "object", additionalProperties: true } as never;
   const record = (data: object) => appendFileSync(process.env.PROBE_TRACE!, JSON.stringify(data) + "\n");
+  const installedCodex = process.env.PROBE_HOST_VARIANT === "installed-codex";
   const response = (text: string, structuredContent: object) => ({
     content: [{ type: "text" as const, text }], details: {}, structuredContent,
   });
@@ -22,6 +23,13 @@ export default function (pi: ExtensionAPI) {
           ] }],
         }],
       };
+      if (installedCodex) {
+        catalog.inheritedProviderInstanceId = "gentle-shell";
+        catalog.providers = [{
+          providerInstanceId: "gentle-shell", driverKind: "pi", canRunChildTask: true, canRunCrossProviderChildTask: false,
+          models: [{ id: "openai-codex/gpt-6.2-sol", options: [{ id: "thinking", values: ["low", "medium", "high"] }] }],
+        }];
+      }
       if (process.env.PROBE_HOST_VARIANT === "duplicate-provider") catalog.providers.push(catalog.providers[0]);
       if (process.env.PROBE_HOST_VARIANT === "duplicate-model") catalog.providers[0].models.push(catalog.providers[0].models[0]);
       if (process.env.PROBE_HOST_VARIANT === "deny-cross") catalog.providers[0].canRunCrossProviderChildTask = false;
@@ -40,7 +48,8 @@ export default function (pi: ExtensionAPI) {
         throw new Error("Configured options were not passed as their exact catalog types");
       }
       if (!request.clientRequestId.startsWith("gentle-t3:")) throw new Error("Missing request identity");
-      record({ launch: "t3", task: request.task, provider: request.target.providerInstanceId, model: request.target.model });
+      record({ launch: "t3", task: request.task, provider: request.target.providerInstanceId, model: request.target.model,
+        ...(installedCodex ? { options: request.target.options } : {}) });
       if (process.env.PROBE_HOST_VARIANT === "throw-after-accept") throw new Error("Synthetic lost response");
       if (request.task === "fixture-abort") {
         record({ nonce: "fixture-accepted" });
@@ -57,6 +66,8 @@ export default function (pi: ExtensionAPI) {
         workState: "result_available", hasPendingChildRuns: false,
         providerInstanceId: "probe-instance", model: "probe-model", link: "t3://fixture-child",
         executedModel: "probe-model-high", hasPendingQuestion: false, pendingApproval: null, waitTimedOut: false,
+        ...(installedCodex ? { providerInstanceId: "gentle-shell", model: "openai-codex/gpt-6.2-sol",
+          executedModel: "openai-codex/gpt-6.2-sol" } : {}),
       };
       const outcome = {
         "fixture-wait": { ...base, status: "running", workState: "working", waitTimedOut: true,

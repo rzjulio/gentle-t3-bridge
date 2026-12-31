@@ -30,20 +30,41 @@ Reopen T3 and select **Gentle Shell** for a new thread. The default parent is `o
 
 ## How the bridge works
 
-1. The active profile maps an exact role to a T3 provider instance, driver, model ID, and optional typed settings. The default `research` profile maps `explore` to **Gemini Helium** and `second-opinion` to **Gemini Neon** using the existing Antigravity instance.
-2. When you explicitly authorize a bounded task, the parent can call `gentle_t3_delegate` with the role and task. For example: “Use the bridge's `explore` role to map the files relevant to this bug. Do not edit them.”
+1. The active profile maps an exact role to a T3 provider instance, driver, model ID, and optional typed settings. Fresh installs provide three profiles: `economico`, `moderado` (active by default), and `ultra`.
+2. When you explicitly authorize a bounded task, the parent can call `gentle_t3_delegate` with the role and task. For example: “Use the bridge's `gentle-ai-explore` role to map the files relevant to this bug. Do not edit them.”
 3. Rust resolves the route; the extension verifies that T3 advertises the provider, model, and options for delegation, then asks T3 to launch the child. T3 controls authentication, approvals, task state, cancellation, and the child result. The bridge does not fall back to another model or retry an unconfirmed dispatch.
 4. `gentle_t3_receipt` reads recorded dispatch metadata by request ID from the current Pi session, including after resume. It does not fetch live state. Use T3 to check the child before retrying an unconfirmed request.
 
-Native Gentle Shell `subagent_run` is unchanged. The bridge neither intercepts native delegation nor decides when the parent should delegate. See the [verification matrix](docs/VERIFICATION.md#explicit-bridge-verification) for real-session evidence and limits.
+### Bundled routes
+
+| Bridge role | `economico` | `moderado` | `ultra` |
+| --- | --- | --- | --- |
+| `gentle-ai-explore` | Luna 6 High | Terra 6.1 Low | Sol 6.2 Low |
+| `gentle-ai-worker` | Terra 6.1 High | Sol 6.2 Medium | Astra 6.3 Medium |
+| `gentle-ai-verify` | Neon | Neon | Neon |
+| `review-readability` | Helium | Helium | Helium |
+| `review-reliability` | Terra 6.1 High | Sol 6.2 Medium | Astra 6.3 Medium |
+| `review-resilience` | Neon | Neon | Neon |
+| `review-risk` | Terra 6.1 High | Sol 6.2 High | Astra 6.3 High |
+| `review-refuter` | Terra 6.1 High | Sol 6.2 High | Astra 6.3 High |
+| `review-validator` | Terra 6.1 High | Sol 6.2 High | Astra 6.3 High |
+| `jd-judge-a` | Terra 6.1 High | Sol 6.2 High | Astra 6.3 High |
+| `jd-judge-b` | Neon | Neon | Neon |
+| `jd-fix-agent` | Terra 6.1 High | Sol 6.2 High | Astra 6.3 Medium |
+
+Codex routes use the registered Gentle Shell provider. Helium and Neon use the existing Antigravity provider without setting an effort override.
+
+Matching role names do **not** connect these profiles to Gentle Shell's native reviews, Judgment Day, or `subagent_run`. The routes apply only to explicitly authorized bridge calls and do not grant native role permissions. See the [verification matrix](docs/VERIFICATION.md#explicit-bridge-verification) for real-session evidence and limits.
 
 ## Manage models
 
-Open the terminal editor:
+On macOS, open the terminal editor with:
 
 ```sh
-"$HOME/.local/share/gentle-t3/bin/gentle-t3" models tui
+gentle-t3
 ```
+
+A default installation links `~/.local/bin/gentle-t3` to the installed command without replacing an existing file. If no `gentle-t3` is found on `PATH`, the installer shows how to append `~/.local/bin` for the current terminal; it does not edit shell startup files. If another command named `gentle-t3` takes precedence, or you used a custom install location, run the full bridge command printed by the installer.
 
 On Windows:
 
@@ -57,10 +78,9 @@ Use the arrow keys and Enter to create or activate profiles, add roles, and choo
 ```sh
 CLI="$HOME/.local/share/gentle-t3/bin/gentle-t3"
 "$CLI" models list
-"$CLI" models set research explore antigravity antigravity gemini-helium
-"$CLI" models set research second-opinion antigravity antigravity gemini-4-neon
-"$CLI" models check explore
-"$CLI" models use research
+"$CLI" models check gentle-ai-explore
+"$CLI" models use economico
+"$CLI" models set economico review-readability antigravity antigravity gemini-helium
 ```
 
 `models set PROFILE ROLE INSTANCE DRIVER MODEL [OPTION...]` adds or replaces one route. Optional columns use types such as `thought_level=str:low` or `feature=bool:true`; T3 must advertise the exact option and value. `models remove PROFILE ROLE` removes a route without allowing the active profile to become empty. `models check ROLE` validates the local mapping without launching a model. Changes apply to new Pi sessions; they do not alter native Gentle Shell profiles or change the parent model of a running T3 thread.
@@ -71,4 +91,4 @@ The CLI maintains `routes.tsv` and a separate active-profile file in the bridge 
 
 The [workflow](.github/workflows/installer.yml) builds and tests macOS Apple Silicon and Windows x64 packages. Branch and pull-request builds upload temporary Actions artifacts only. For a pushed `v<version>` tag that matches `Cargo.toml`, the **release** job waits for both builds, downloads their artifacts, and creates one GitHub Release containing the two quick installers, two platform archives, and two SHA-256 files. It does not rebuild or install anything on a user's computer.
 
-Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**. To uninstall, remove the managed **Gentle Shell** provider in T3, then remove the bridge's dedicated `~/.local/share/gentle-t3` or `%LOCALAPPDATA%\gentle-t3` directory if you no longer need its routes. Do not remove the Gentle Shell agent home.
+Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**. To uninstall, remove the managed **Gentle Shell** provider in T3, then remove the bridge's dedicated `~/.local/share/gentle-t3` or `%LOCALAPPDATA%\gentle-t3` directory if you no longer need its routes. On macOS, also remove `~/.local/bin/gentle-t3` if it is the installer-created link to that bridge. Do not remove the Gentle Shell agent home.

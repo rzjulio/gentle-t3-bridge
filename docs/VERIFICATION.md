@@ -77,6 +77,24 @@ The offline suite for this installation initially exposed a test-only macOS file
 
 ## Installer and model CLI
 
+### Bundled profile matrix
+
+- The focused installer test failed before the change: a fresh install selected `research` instead of `moderado`. With the new defaults, `GENTLE_T3_BRIDGE_BIN="$PWD/target/debug/gentle-t3-bridge" node --test test/distribution.test.mjs` passed all 21 tests. The regression test checks all 36 routes through `models check` and verifies that reinstall preserves both the active profile and an edited route.
+- `cargo test --locked --offline` passed 7 tests; the offline `npm test` command above passed 14 tests with the existing pinned Pi and Gentle packages. `sh test/quick-install.sh` passed and `sh distribution/build.sh` built and extracted a macOS Apple Silicon archive in temporary storage.
+- Windows and the real T3 archive smoke were not executed for this change; their updated fixtures passed `node --check test/windows-distribution.test.mjs` and `sh -n test/t3-smoke.sh`. The requested routes were not exercised against live model accounts.
+
+### Short command on macOS
+
+- The focused test failed before the change because the installer printed an absolute command and did not create a shortcut. The same test passed with a temporary `HOME` and `PATH`: it invoked `gentle-t3` by name, checked bare-command TUI entry, verified dry-run and reinstall behavior, and confirmed an existing command was left untouched.
+- The full `test/distribution.test.mjs` suite passed all 22 tests. `sh test/quick-install.sh` passed, and `sh distribution/build.sh` produced an archive whose extracted `manage.mjs` matched the tested source. No live installation or Windows runtime was changed or exercised for the shortcut.
+
+### Review follow-ups
+
+- A focused installer test reproduced a shadowed `gentle-t3` when an earlier `PATH` entry contained a symlink followed by `..`. It now passes: the installer prints only its full command, without suggesting a `PATH` reorder, and the shell still finds the original command first.
+- The offline Pi/T3 fixture reads the installed `moderado` routes without overriding them. It records one `gentle-ai-worker` launch on `gentle-shell` for `openai-codex/gpt-6.2-sol` with exactly `thinking: "medium"`. Without the fixture catalog entry, the focused test failed because the route was ineligible; with the catalog entry, it passed.
+
+### v0.1.1 release baseline
+
 - `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.
 - `GENTLE_T3_BRIDGE_BIN=/absolute/path/to/gentle-t3-bridge node --test test/distribution.test.mjs`: 20 tests passed in the v0.1.1 macOS build. They cover registration and CLI routes, ownership locking and recovery, malformed settings and paths, a controlled fresh-publication/recovery overlap, prerequisites, and preservation of unrelated settings.
 - The real installed Gentle Shell completed the archive's read-only preflight with no Rust on PATH and a disposable T3 settings file. No existing providers were changed.

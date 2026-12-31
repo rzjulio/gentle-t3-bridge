@@ -65,9 +65,9 @@ test("Windows archive installs and launches Pi with saved model routes", { skip:
   assert.deepEqual(persisted, baseline);
   assert.equal(provider.config.binaryPath, join(root, "bin/launch-pi.exe"));
   const args = ["--mode", "rpc", "argument with spaces"];
-  assert.deepEqual(JSON.parse(invoke(provider.config.binaryPath, args)), { args, profile: "research", agent: temp });
+  assert.deepEqual(JSON.parse(invoke(provider.config.binaryPath, args)), { args, profile: "moderado", agent: temp });
   assert.match(install(), /already registered/);
   assert.equal(readFileSync(settings, "utf8"), modified);
   assert.equal(invoke("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-    join(root, "bin/gentle-t3.ps1"), "models", "check", "explore"]).trim(), "antigravity\tgemini-helium\tantigravity");
+    join(root, "bin/gentle-t3.ps1"), "models", "check", "gentle-ai-explore"]).trim(), "gentle-shell\topenai-codex/gpt-6.1-terra\tpi\tthinking=str:low");
 });

@@ -61,7 +61,7 @@ install_archive --parent-model "$model"
 cp "$root/t3/userdata/settings.json" "$root/installed-settings.json"
 install_archive
 cmp "$root/t3/userdata/settings.json" "$root/installed-settings.json"
-"$root/installed/bin/gentle-t3" models set research explore gentle-shell pi "$model"
+"$root/installed/bin/gentle-t3" models set moderado gentle-ai-explore gentle-shell pi "$model"
 
 profile='(version 1)(allow default)
 (deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))
@@ -91,7 +91,7 @@ run --version
 echo "Real T3 server accepted the isolated workspace."
 
 script=$(node -e 'console.log("PROBE_B64 " + Buffer.from(process.argv[1]).toString("base64url"))' \
-  '[{"name":"subagent_list_agents","args":{}},{"name":"gentle_t3_delegate","args":{"role":"explore","task":"PROBE_CHILD_realt3"}}]')
+  '[{"name":"subagent_list_agents","args":{}},{"name":"gentle_t3_delegate","args":{"role":"gentle-ai-explore","task":"PROBE_CHILD_realt3"}}]')
 if run thread start "$root/workspace" "$script" \
   --provider gentle-shell --model "$model" --wait --json > "$root/thread.log" 2>&1; then
   node --input-type=module - "$root/thread.log" "$root/trace" <<'NODE'

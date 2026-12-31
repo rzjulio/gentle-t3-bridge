@@ -65,6 +65,56 @@ test("installer registers only its new T3 provider and is idempotent", t => {
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
 });
 
+test("fresh install seeds the approved matrix and reinstall preserves edits and selection", t => {
+  const f = fixture(t);
+  const setup = install(f);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(readFileSync(join(f.root, "profile"), "utf8"), "moderado\n");
+  const matrix = {
+    "gentle-ai-explore": ["gpt-6-luna/high", "gpt-6.1-terra/low", "gpt-6.2-sol/low"],
+    "gentle-ai-worker": ["gpt-6.1-terra/high", "gpt-6.2-sol/medium", "gpt-6.3-astra/medium"],
+    "gentle-ai-verify": ["neon", "neon", "neon"],
+    "review-readability": ["helium", "helium", "helium"],
+    "review-reliability": ["gpt-6.1-terra/high", "gpt-6.2-sol/medium", "gpt-6.3-astra/medium"],
+    "review-resilience": ["neon", "neon", "neon"],
+    "review-risk": ["gpt-6.1-terra/high", "gpt-6.2-sol/high", "gpt-6.3-astra/high"],
+    "review-refuter": ["gpt-6.1-terra/high", "gpt-6.2-sol/high", "gpt-6.3-astra/high"],
+    "review-validator": ["gpt-6.1-terra/high", "gpt-6.2-sol/high", "gpt-6.3-astra/high"],
+    "jd-judge-a": ["gpt-6.1-terra/high", "gpt-6.2-sol/high", "gpt-6.3-astra/high"],
+    "jd-judge-b": ["neon", "neon", "neon"],
+    "jd-fix-agent": ["gpt-6.1-terra/high", "gpt-6.2-sol/high", "gpt-6.3-astra/medium"],
+  };
+  const profiles = ["economico", "moderado", "ultra"];
+  const routes = join(f.root, "routes.tsv");
+  const list = invoke(f, "models", "list");
+  assert.equal(list.status, 0, list.stderr);
+  assert.equal(list.stderr, "");
+  assert.equal(list.stdout.split("\n")[0], "Active profile: moderado");
+  assert.equal(list.stdout.trimEnd().split("\n").length, 38);
+  for (const [column, profile] of profiles.entries()) {
+    const use = invoke(f, "models", "use", profile);
+    assert.equal(use.status, 0, use.stderr);
+    for (const [role, targets] of Object.entries(matrix)) {
+      const [model, thinking] = targets[column].split("/");
+      const expected = thinking
+        ? `gentle-shell\topenai-codex/${model}\tpi\tthinking=str:${thinking}\n`
+        : `antigravity\t${model === "neon" ? "gemini-4-neon" : "gemini-helium"}\tantigravity\n`;
+      const check = invoke(f, "models", "check", role);
+      assert.equal(check.status, 0, check.stderr);
+      assert.equal(check.stdout, expected, `${profile}/${role}`);
+      assert.equal(check.stderr, "");
+    }
+  }
+  const edit = invoke(f, "models", "set", "ultra", "review-readability", "antigravity", "antigravity", "gemini-4-neon");
+  assert.equal(edit.status, 0, edit.stderr);
+  const before = readFileSync(routes, "utf8");
+  const reinstall = install(f);
+  assert.equal(reinstall.status, 0, reinstall.stderr);
+  assert.equal(reinstall.stderr, "");
+  assert.equal(readFileSync(routes, "utf8"), before);
+  assert.equal(readFileSync(join(f.root, "profile"), "utf8"), "ultra\n");
+});
+
 test("operator can change and validate model routes without editing T3 settings", t => {
   const f = fixture(t);
   const setup = install(f);
@@ -82,6 +132,102 @@ test("operator can change and validate model routes without editing T3 settings"
   assert.equal(readFileSync(routes, "utf8"), before);
   assert.notEqual(invoke(f, "models", "remove", "custom", "map").status, 0);
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
+});
+
+test("default macOS install exposes bare gentle-t3, without overwriting an existing command", t => {
+  const f = fixture(t);
+  const home = dirname(f.root);
+  f.root = join(home, ".local/share/gentle-t3");
+  const bin = join(home, ".local/bin");
+  const link = join(bin, "gentle-t3");
+  const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` };
+  const setup = (...args) => spawnSync(process.execPath, [manage.pathname, "--t3-home", f.t3, "install",
+    "--bundle", bundle, "--binary", binary, "--discovery", f.discovery, ...args], { env, encoding: "utf8" });
+
+  const dry = setup("--dry-run");
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.stderr, "");
+  assert.equal(existsSync(bin), false);
+  const installed = setup();
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(installed.stderr, "");
+  assert.match(installed.stdout, /Configure models: gentle-t3\n$/);
+  const command = spawnSync("gentle-t3", ["models", "check", "gentle-ai-verify"], { env, encoding: "utf8" });
+  assert.equal(command.status, 0, command.stderr);
+  assert.equal(command.stdout, "antigravity\tgemini-4-neon\tantigravity\n");
+  assert.equal(command.stderr, "");
+  const bare = spawnSync("gentle-t3", [], { env, encoding: "utf8" });
+  assert.equal(bare.status, 1);
+  assert.equal(bare.stdout, "");
+  assert.match(bare.stderr, /interactive terminal/);
+
+  rmSync(link);
+  const check = setup("--dry-run");
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(check.stderr, "");
+  assert.equal(existsSync(link), false);
+  const reinstall = setup();
+  assert.equal(reinstall.status, 0, reinstall.stderr);
+  assert.equal(reinstall.stderr, "");
+  assert.equal(reinstall.stdout, "Gentle Shell is already registered. Configure routes with gentle-t3\n");
+  rmSync(link);
+  writeFileSync(link, "existing command\n", { mode: 0o700 });
+  const collision = setup();
+  assert.equal(collision.status, 0, collision.stderr);
+  assert.match(collision.stderr, /already exists; not overwritten/);
+  assert.equal(collision.stdout, "Gentle Shell is already registered. Configure routes with "
+    + `'${join(f.root, "bin/gentle-t3")}' models tui\n`);
+  assert.equal(readFileSync(link, "utf8"), "existing command\n");
+});
+
+test("installer respects PATH shadowing through a symlink followed by ..", t => {
+  const f = fixture(t);
+  const home = dirname(f.root);
+  const bin = join(home, ".local/bin");
+  const foreign = join(home, "foreign");
+  mkdirSync(join(foreign, "child"), { recursive: true });
+  symlinkSync(join(foreign, "child"), join(home, "via"));
+  const other = join(foreign, "gentle-t3");
+  writeFileSync(other, "#!/bin/sh\nprintf 'other command\\n'\n", { mode: 0o700 });
+  const env = { ...process.env, HOME: home, PATH: `${home}/via/..:${bin}:/usr/bin:/bin` };
+  const installed = spawnSync(process.execPath, [manage.pathname, "--t3-home", f.t3, "install",
+    "--bundle", bundle, "--binary", binary, "--discovery", f.discovery], { env, encoding: "utf8" });
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(installed.stderr, "");
+  assert.equal(installed.stdout, "Installed and registered Gentle Shell in T3.\n"
+    + `Configure models: '${join(home, ".local/share/gentle-t3/bin/gentle-t3")}' models tui\n`);
+  const shadowed = spawnSync("/bin/sh", ["-c", "gentle-t3"], { env, encoding: "utf8" });
+  assert.equal(shadowed.status, 0, shadowed.stderr);
+  assert.equal(shadowed.stdout, "other command\n");
+  assert.equal(shadowed.stderr, "");
+});
+
+test("installer does not take over a gentle-t3 later on PATH", t => {
+  const f = fixture(t);
+  const home = dirname(f.root);
+  const bin = join(home, ".local/bin"), foreign = join(home, "foreign");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(foreign);
+  const command = "#!/bin/sh\nprintf 'other command\\n'\n";
+  writeFileSync(join(foreign, "gentle-t3"), command, { mode: 0o700 });
+  const env = { ...process.env, HOME: home, PATH: `${bin}:${foreign}:/usr/bin:/bin` };
+  const setup = () => spawnSync(process.execPath, [manage.pathname, "--t3-home", f.t3, "install",
+    "--bundle", bundle, "--binary", binary, "--discovery", f.discovery], { env, encoding: "utf8" });
+  const fallback = `'${join(home, ".local/share/gentle-t3/bin/gentle-t3")}' models tui\n`;
+  const installed = setup();
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(installed.stderr, "");
+  assert.equal(installed.stdout, "Installed and registered Gentle Shell in T3.\nConfigure models: " + fallback);
+  const reinstall = setup();
+  assert.equal(reinstall.status, 0, reinstall.stderr);
+  assert.equal(reinstall.stderr, "");
+  assert.equal(reinstall.stdout, "Gentle Shell is already registered. Configure routes with " + fallback);
+  assert.equal(existsSync(join(bin, "gentle-t3")), false);
+  assert.equal(readFileSync(join(foreign, "gentle-t3"), "utf8"), command);
+  const current = spawnSync("gentle-t3", [], { env, encoding: "utf8" });
+  assert.equal(current.status, 0, current.stderr);
+  assert.equal(current.stderr, "");
+  assert.equal(current.stdout, "other command\n");
 });
 
 test("installer refuses an unmanaged provider collision without changing settings", t => {
@@ -128,12 +274,12 @@ test("generated launcher preserves quoted paths and works without Rust or Node o
   const started = spawnSync(provider.config.binaryPath, [...args, "--mode", "rpc"], { env, encoding: "utf8" });
   assert.equal(started.status, 0, started.stderr);
   assert.deepEqual(JSON.parse(readFileSync(launch)), {
-    args: [...args, "--mode", "rpc"], home: discovery.agent, profile: "research",
+    args: [...args, "--mode", "rpc"], home: discovery.agent, profile: "moderado",
     binary: join(f.root, "bin/gentle-t3-bridge"),
   });
-  const check = spawnSync(join(f.root, "bin/gentle-t3"), ["models", "check", "explore"], { env, encoding: "utf8" });
+  const check = spawnSync(join(f.root, "bin/gentle-t3"), ["models", "check", "gentle-ai-explore"], { env, encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
-  assert.equal(check.stdout, "antigravity\tgemini-helium\tantigravity\n");
+  assert.equal(check.stdout, "gentle-shell\topenai-codex/gpt-6.1-terra\tpi\tthinking=str:low\n");
 });
 
 test("malformed T3 settings are left byte-for-byte intact", t => {
@@ -233,7 +379,7 @@ test("models rejects another T3 home without changing the active profile or rout
   const before = paths.map(path => readFileSync(path, "utf8"));
   const result = spawnSync(process.execPath, [
     manage.pathname, "--root", f.root, "--t3-home", f.root, "models", "set",
-    "research", "explore", "antigravity", "antigravity", "another",
+    "moderado", "gentle-ai-explore", "antigravity", "antigravity", "another",
   ], { encoding: "utf8" });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /different T3 home/);
@@ -243,7 +389,7 @@ test("models rejects another T3 home without changing the active profile or rout
 test("installer recovers an intact staged install without touching other settings", t => {
   const f = fixture(t);
   assert.equal(install(f).status, 0);
-  assert.equal(invoke(f, "models", "set", "research", "explore", "antigravity", "antigravity", "custom").status, 0);
+  assert.equal(invoke(f, "models", "set", "moderado", "gentle-ai-explore", "antigravity", "antigravity", "custom").status, 0);
   const before = readFileSync(join(f.root, "routes.tsv"), "utf8");
   writeFileSync(f.settings, JSON.stringify(f.baseline));
   const recovered = install(f);
@@ -264,7 +410,7 @@ test("an abruptly terminated model editor does not leave its lock held", t => {
     db.exec("BEGIN EXCLUSIVE"); process.kill(process.pid, "SIGKILL");
   `, path]);
   assert.equal(deadEditor.signal, "SIGKILL");
-  assert.equal(invoke(f, "models", "set", "research", "explore", "antigravity", "antigravity", "other").status, 0);
+  assert.equal(invoke(f, "models", "set", "moderado", "gentle-ai-explore", "antigravity", "antigravity", "other").status, 0);
 });
 
 test("symlink then parent traversal targets the T3 home chosen by the filesystem", t => {
@@ -319,7 +465,7 @@ test("recovery refuses missing or invalid mutable route configuration", t => {
   rmSync(routes);
   assert.notEqual(install(f).status, 0);
   assert.equal(readFileSync(f.settings, "utf8"), before);
-  writeFileSync(routes, "gentle-t3-routes/v1\nresearch\texplore\tantigravity");
+  writeFileSync(routes, "gentle-t3-routes/v1\nmoderado\tgentle-ai-explore\tantigravity");
   assert.notEqual(install(f).status, 0);
   assert.equal(readFileSync(f.settings, "utf8"), before);
   assert.ok(existsSync(join(f.root, "bin/launch-pi")));
@@ -400,8 +546,8 @@ def wait_for(text):
         data += os.read(fd, 65536)
 try:
     for text, key in [
-        ("Edit a profile", b"\r"), ("Choose a profile", b"\r"),
-        ("Routes in research", b"\r"), ("Model for explore", b"\x1b[B\r"),
+        ("Edit a profile", b"\r"), ("Choose a profile", b"\x1b[B\r"),
+        ("Routes in moderado", b"\r"), ("Model for gentle-ai-explore", b"\x1b[B\r"),
         ("Typed options", b"\n"), ("Route saved. Start a new Pi session.", b"\x1b[A\r"),
     ]:
         wait_for(text)
@@ -426,5 +572,5 @@ finally:
   const editor = spawnSync("python3", ["-c", driver, join(f.root, "bin/gentle-t3"), "models", "tui"],
     { encoding: "utf8", timeout: 35000 });
   assert.equal(editor.status, 0, editor.stderr);
-  assert.equal(invoke(f, "models", "check", "explore").stdout, "antigravity\tgemini-4-neon\tantigravity\n");
+  assert.equal(invoke(f, "models", "check", "gentle-ai-explore").stdout, "antigravity\tgemini-4-neon\tantigravity\n");
 });

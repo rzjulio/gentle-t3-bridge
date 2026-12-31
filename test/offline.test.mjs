@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
@@ -222,6 +222,41 @@ const routeEnv = () => ({
   GENTLE_T3_BRIDGE_BIN: process.env.GENTLE_T3_BRIDGE_BIN,
   GENTLE_T3_ROUTES: "explore\tprobe-instance\tprobe-model",
   T3_PI_MCP_EXTENSION_PATH: hostFixture,
+});
+
+test("installed Codex route sends its exact thinking option to T3", async t => {
+  const work = mkdtempSync(join(tmpdir(), "gt3-installed-route-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const bundle = dirname(here);
+  const root = join(work, "bridge"), t3 = join(work, "t3"), discovery = join(work, "discovery.json");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  writeFileSync(join(t3, "userdata/server-owner.sqlite"), "");
+  writeFileSync(join(t3, "userdata/settings.json"), JSON.stringify({ providerInstances: {
+    antigravity: { driver: "antigravity", enabled: true },
+  } }));
+  writeFileSync(discovery, JSON.stringify({ node: process.execPath, pi, agent: work,
+    gentleLoaded: true, models: ["openai-codex/gpt-6.2-sol"],
+  }));
+  const installed = spawnSync(process.execPath, [join(bundle, "distribution/manage.mjs"),
+    "--root", root, "--t3-home", t3, "install", "--bundle", bundle,
+    "--binary", process.env.GENTLE_T3_BRIDGE_BIN, "--discovery", discovery,
+  ], { env: { HOME: work, PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(installed.stderr, "");
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), PROBE_HOST_VARIANT: "installed-codex",
+    GENTLE_T3_BRIDGE_BIN: join(root, "bin/gentle-t3-bridge"),
+    GENTLE_T3_PROFILE: readFileSync(join(root, "profile"), "utf8").trim(),
+    GENTLE_T3_ROUTES: readFileSync(join(root, "routes.tsv"), "utf8"),
+  });
+  const events = await rpc.turn(call(bridgeTool, { role: "gentle-ai-worker", task: "fixture-installed-route" }));
+  const outcome = ended(events, bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+  assert.match(resultText(outcome), /fixture result/);
+  assert.deepEqual(rpc.launches(), [{ capabilities: "openai-codex/gpt-6.2-sol" }, {
+    launch: "t3", task: "fixture-installed-route", provider: "gentle-shell",
+    model: "openai-codex/gpt-6.2-sol", options: { thinking: "medium" },
+  }]);
 });
 
 test("explicit Rust route reaches the pinned T3 tools once; native Gentle stays local", async t => {

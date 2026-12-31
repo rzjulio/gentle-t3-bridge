@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import {
   accessSync, chmodSync, copyFileSync, constants, existsSync, lstatSync, mkdirSync,
-  mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -26,12 +26,36 @@ const resolverFile = windows ? "bin/gentle-t3-bridge.exe" : "bin/gentle-t3-bridg
 const psQuote = value => "'" + value.replaceAll("'", "''") + "'";
 const defaultT3 = join(homedir(), ".t3");
 const defaultParent = "openai-codex/gpt-6.2-sol";
-const routeDefaults = [
-  header,
-  "research\texplore\tantigravity\tantigravity\tgemini-helium",
-  "research\tsecond-opinion\tantigravity\tantigravity\tgemini-4-neon",
-].join("\n") + "\n";
-const policy = `Use the explicit Gentle T3 bridge only when the user authorizes external delegation and the task fits the configured role. For bounded independent exploration, use role explore. For a second opinion, use role second-opinion. Keep ordinary Gentle Shell subagents available. Send only the necessary task, not unrelated project context. Check native T3 task state instead of retrying an unconfirmed launch.\n`;
+const defaultProfile = "moderado";
+const codex = (model, thinking) => [providerId, "pi", `openai-codex/${model}`, `thinking=str:${thinking}`];
+const lunaHigh = codex("gpt-6-luna", "high");
+const terraLow = codex("gpt-6.1-terra", "low");
+const terraHigh = codex("gpt-6.1-terra", "high");
+const solLow = codex("gpt-6.2-sol", "low");
+const solMedium = codex("gpt-6.2-sol", "medium");
+const solHigh = codex("gpt-6.2-sol", "high");
+const astraMedium = codex("gpt-6.3-astra", "medium");
+const astraHigh = codex("gpt-6.3-astra", "high");
+const helium = ["antigravity", "antigravity", "gemini-helium"];
+const neon = ["antigravity", "antigravity", "gemini-4-neon"];
+const routeMatrix = {
+  "gentle-ai-explore": [lunaHigh, terraLow, solLow],
+  "gentle-ai-worker": [terraHigh, solMedium, astraMedium],
+  "gentle-ai-verify": [neon, neon, neon],
+  "review-readability": [helium, helium, helium],
+  "review-reliability": [terraHigh, solMedium, astraMedium],
+  "review-resilience": [neon, neon, neon],
+  "review-risk": [terraHigh, solHigh, astraHigh],
+  "review-refuter": [terraHigh, solHigh, astraHigh],
+  "review-validator": [terraHigh, solHigh, astraHigh],
+  "jd-judge-a": [terraHigh, solHigh, astraHigh],
+  "jd-judge-b": [neon, neon, neon],
+  "jd-fix-agent": [terraHigh, solHigh, astraMedium],
+};
+const routeDefaults = [header, ...["economico", defaultProfile, "ultra"].flatMap((profile, column) =>
+  Object.entries(routeMatrix).map(([role, targets]) => [profile, role, ...targets[column]].join("\t")),
+)].join("\n") + "\n";
+const policy = `Use the explicit Gentle T3 bridge only when the user authorizes external delegation and the task fits the configured role. For bounded independent exploration, use role gentle-ai-explore. A bridge role name only selects a model; it does not run a native Gentle Shell review, verifier, or Judgment Day workflow or grant its permissions. Keep ordinary Gentle Shell subagents available. Send only the necessary task, not unrelated project context. Check native T3 task state instead of retrying an unconfirmed launch.\n`;
 
 const fail = message => { throw new Error(message); };
 const shell = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -191,6 +215,52 @@ function resolveRoute(root, routes, profile, role) {
   return result.stdout;
 }
 
+function installModelShortcut(root) {
+  if (windows || root !== defaultRoot) return false;
+  const cli = join(root, cliFile);
+  const bin = join(homedir(), ".local/bin");
+  const shortcut = join(bin, "gentle-t3");
+  try {
+    accessSync(regular(cli), constants.X_OK);
+    const current = findModelCommand();
+    if (current && current !== realpathSync.native(cli) && !lstatSync(shortcut, { throwIfNoEntry: false })) {
+      return false;
+    }
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    try { symlinkSync(cli, shortcut); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (!lstatSync(shortcut).isSymbolicLink() || readlinkSync(shortcut) !== cli) {
+        fail(shortcut + " already exists; not overwritten.");
+      }
+    }
+    return true;
+  } catch (error) {
+    console.error("Could not expose gentle-t3 on PATH: " + error.message);
+    return false;
+  }
+}
+
+function findModelCommand() {
+  for (const dir of (process.env.PATH ?? "").split(":")) {
+    // Let the filesystem interpret symlinks and parent-directory segments in PATH order.
+    const path = `${dir || "."}/gentle-t3`;
+    try {
+      accessSync(path, constants.X_OK);
+      const target = realpathSync.native(path);
+      if (lstatSync(target).isFile()) return target;
+    } catch { /* Not an executable candidate on PATH. */ }
+  }
+}
+
+function modelCommand(root, shortcutInstalled) {
+  const fallback = userCommand(root, ["models", "tui"]);
+  if (!shortcutInstalled) return fallback;
+  const current = findModelCommand();
+  if (current) return current === realpathSync.native(join(root, cliFile)) ? "gentle-t3" : fallback;
+  return fallback + '\nTo enable gentle-t3 in this terminal, run: export PATH="$PATH:$HOME/.local/bin"';
+}
+
 function install(root, t3, args) {
   const flags = readOptions(args, ["--bundle", "--binary", "--discovery", "--parent-model"], ["--dry-run"]);
   for (const k of ["--bundle", "--binary", "--discovery"]) if (!flags[k]) fail("Missing option: " + k);
@@ -234,7 +304,8 @@ function install(root, t3, args) {
         fail("This installation already has a different parent model. Change the model in T3; nothing was overwritten.");
       }
     }
-    console.log("Gentle Shell is already registered. Configure routes with " + userCommand(root, ["models", "tui"]));
+    const shortcut = !flags["--dry-run"] && installModelShortcut(root);
+    console.log("Gentle Shell is already registered. Configure routes with " + modelCommand(root, shortcut));
     return;
   }
   const parent = flags["--parent-model"] ?? managed?.parent ?? defaultParent;
@@ -280,6 +351,10 @@ function install(root, t3, args) {
     resolveRoute(root, routes, profile, active[1]);
     register();
     console.log("Recovered installation and registered Gentle Shell in T3.");
+    if (!windows && root === defaultRoot) {
+      const shortcut = installModelShortcut(root);
+      console.log("Configure models: " + modelCommand(root, shortcut));
+    }
     return;
   }
 
@@ -311,7 +386,7 @@ function install(root, t3, args) {
         "exec " + shell(runtime.node) + " " + shell(runtime.pi) + ' "$@"', "",
       ].join("\n"), { mode: 0o700 });
     }
-    writeFileSync(join(stage, "profile"), "research\n", { mode: 0o600 });
+    writeFileSync(join(stage, "profile"), defaultProfile + "\n", { mode: 0o600 });
     writeFileSync(join(stage, "routes.tsv"), routeDefaults, { mode: 0o600 });
     writeFileSync(join(stage, "roles.md"), policy, { mode: 0o600 });
     writeFileSync(join(stage, "installation.json"), JSON.stringify({
@@ -327,7 +402,8 @@ function install(root, t3, args) {
     if (existsSync(stage)) rmSync(stage, { recursive: true });
   }
   console.log("Installed and registered Gentle Shell in T3.");
-  console.log("Configure models: " + userCommand(root, ["models", "tui"]));
+  const shortcut = installModelShortcut(root);
+  console.log("Configure models: " + modelCommand(root, shortcut));
 }
 
 function models(root, [command, ...args]) {
