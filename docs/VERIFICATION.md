@@ -1,0 +1,161 @@
+# Evidence and verification
+
+## Offline probe
+
+Run on macOS against already installed Pi and Gentle packages. The probe uses npm for the test command, no package installation, and no bridge runtime dependencies. The Pi peer is pinned exactly in the manifest; the runner checks the installed Pi and Gentle versions before starting. There is no dependency lockfile because the probe uses existing host packages rather than resolving a dependency tree in this repository.
+
+```sh
+cargo build --locked --offline
+PI_BIN="/path/to/pi" GENTLE_PACKAGE_DIR="/path/to/node_modules/gentle-pi" \
+GENTLE_T3_BRIDGE_BIN="$PWD/target/debug/gentle-t3-bridge" npm test
+```
+
+| Component | Observed |
+| --- | --- |
+| Node | 26.13.1 |
+| Pi peer and test runtime | 1.12.0 from the Gentle Shell installation prefix; the unrelated Pi on PATH was 1.8.0 and was not tested |
+| Gentle Shell package | `gentle-pi` 5.7.1 from the existing Gentle Shell runtime installation |
+| Installed T3 Code Beta | 0.1.18 from the application bundle; not launched by the probe |
+| Read-only reference checkouts | Gentle Shell `2596657bbd05fe94faae39802f0ac6ef761847a0`; T3 `317b7f897cd506694b2732e529b2ca8bf1cdfcd2` |
+
+The launcher denies IP network access to the suite and its descendants. Each Pi parent starts with explicit extensions, a fresh workspace, agent directory, HOME and XDG directories, and a disposable session. A scripted provider drives the public Pi RPC interface. It records child model starts with process IDs. A separate test fixture supplies recording doubles for capabilities and delegation. At the time of M0/M1 the manifest loaded an inert entry point; the current test tools still do not ship with the package.
+
+| Probe | Observed evidence |
+| --- | --- |
+| M0 control | Without the bridge, `subagent_list_agents` found the synthetic local role. `subagent_run` returned the child nonce and a native task ID; `subagent_status` and `subagent_result` returned completed state and the same nonce. One distinct Pi child process reached its model. Aborting a separate in-flight run left a native task marked cancelled. |
+| M1 A — nested execution | Real Pi ran capabilities and delegation under the outer call with distinct nested IDs and returned the double's result to the outer tool. A permission hook denial, invalid arguments, missing tool, and model-only tool added zero launches. The real T3 registration/loadout and its user approval path were not exercised. |
+| M1 B/C — ordinary delegation | With the bridge and observer loaded, both the synthetic route candidate and the ordinary local role launched exactly one native Pi child each. No T3 double executed. Blocking the candidate in a separate call stopped launch and returned a tool error, not a native task ID or successful value. This is negative evidence, not the mapped acceptance case. |
+
+**Decision:** stop before M2. In the pinned Pi API, `tool_call` receives the event context and can block or change input, but cannot supply an alternate successful execution. Nested execution belongs to a registered tool's execution context. In the pinned Gentle implementation, `subagent_run` resolves the role and builds the admitted request inside its own execution, then dispatches through the native runner. No supported external hook was found between those steps for substituting an executor while retaining the task lifecycle. Do not turn a pre-admission hook, duplicate tool registration, or post-result handler into a workaround.
+
+The host source registers a model-only alias and public tools with host-selected exposure; callable doubles do not prove that real T3 tools will be available to a separate tool. Effective profile visibility across unsaved edits/resume, T3 approval and cancellation transport, and any real external launch remain unverified. A separate bridge-owned tool would change tool selection and would track external tasks in T3 rather than in native Gentle history. It requires an explicit product decision.
+
+The initial nested test failed before the test extension existed. The first native control run exposed the actual task ID path (`details.gentleAgents.taskId`); the first cancellation probe expected a progress update that RPC did not emit and was replaced with notification from the fixture's worker-start trace. The final offline command passed all five tests; live acceptance was not run.
+
+## Explicit bridge verification
+
+The approved contract is an explicit Pi tool with a dependency-free Rust route resolver. The bridge snapshots the operator's profile, verifies tool origin and callable exposure, validates the exact instance, model, pinned driver and typed options against the capability catalog, then invokes T3 once in bounded wait mode. It retains request IDs and receipts in the current Pi session without storing task text in those receipts. It passes through the native result and continuation. T3 still owns current state, delivery, approval, and cancellation. No background daemon or per-message capability probe is added; resource use has not been benchmarked.
+
+- `cargo test --locked --offline`: six resolver tests passed, including legacy configuration, exact profile selection, and malformed or duplicate configuration rejection.
+- `npm test` with the paths above: fourteen tests passed on real Pi 1.12.0 / Gentle Shell 5.7.1 with a T3 contract double. New coverage includes mismatched receipts and missing execution evidence, pending approval and child work, wait expiry, abort signal propagation without pretending to cancel the child, session isolation and resume, and parallel sessions with different profile selections. The double rejects a missing model, wrong driver, and wrong option type before launch.
+- `PI_BIN=/path/to/pi GENTLE_PACKAGE_DIR=/path/to/node_modules/gentle-pi T3_BIN=/path/to/t3 sh test/package-smoke.sh`: passed a dependency-free Cargo install and same-version reinstall, local npm archive contents check, integration with the packed extension and installed executable against real isolated T3 Code 0.1.18, and Cargo removal. The extension-off control independently proves ordinary Gentle behavior. This is not a cross-version upgrade or release.
+- The installed toolchain did not have rustfmt; it was not downloaded. The repo has no initial Git commit, so there is no baseline commit for a differential worktree. The existing Rust output/exit contracts and native Gentle tools remain covered by regression tests.
+
+The first real delegation exposed two harness issues: T3 can wrap the prompt and its Pi adapter reads streamed text, not only the final message. The fixture now checks the parent and child independently. Actual Pi tool validation also rejects `target.options: []` even though the server accepts arrays; the adapter sends an object and the double enforces this contract.
+
+The smoke harness creates and removes its own T3 and Pi state, enabling only Pi in the disposable settings. Its sandbox allows loopback, not external IP traffic. It verifies the real same-provider path with a versioned profile; the earlier live probe below verifies Antigravity cross-provider selection with the previous route format. The natural-language Codex case below was verified separately. Live approval/cancellation and runtime compatibility beyond the pinned combination remain unverified.
+
+### Live cross-provider probe
+
+On 2026-12-31, the user approved two synthetic calls through the running local T3 Code 0.1.18 and its existing signed-in Antigravity instance. A temporary Pi 1.12.0 parent loaded the real Gentle extension and Rust bridge with a scripted offline parent model. Each thread issued exactly one `gentle_t3_delegate` call. The bridge dispatched through T3's native tools, not through a direct Antigravity invocation.
+
+| Role | Requested model | T3-reported executed model | Child reply independently read back and received by parent |
+| --- | --- | --- | --- |
+| Helium | `gemini-helium` | `gemini-helium-high` | `GT3_H_685` |
+| Neon | `gemini-4-neon` | `gemini-4-neon-high` | `GT3_N_607` |
+
+Both Antigravity children completed with no pending child runs, and the parent receipts matched the independent T3 thread reads. No launch was retried and no project files were sent. The temporary Pi provider was removed and confirmed absent from the live catalog; all other provider settings matched the baseline. The test workspace was removed and the synthetic T3 history was retained. This scripted run alone does not verify natural-language selection, model performance, or extended lifecycle behavior.
+
+### Natural-language Codex → Helium
+
+On 2026-12-31, the user authorized integrating their installed Gentle Shell with their already-running local T3 Code. The persistent provider is named **Gentle Shell**. It points to the Pi binary bundled by the installed Gentle Shell release (Pi 1.12.0/Gentle Shell 5.7.1), uses the same authenticated agent home, and loads the bridge and a short role-selection policy from a dedicated trusted local directory. No credentials were copied or printed. Existing T3 providers were unchanged.
+
+The installed macOS Gentle Shell supervisor rejected Node's socket stdin before any model turn. Adapting stdin to a real pipe allowed startup, but the supervisor dropped custom bridge environment variables; in that attempt Codex selected the bridge but it correctly stopped before Helium. The supported configuration is T3's Pi driver with the installed bundled Pi binary and the existing Gentle Shell agent home, which already declares the Gentle package. This keeps the same Gentle installation and login without an RPC pipe shim or a second login.
+
+In the final scratch thread, the user prompt asked in Spanish for another agent to add 731 and 158 without tools or files. It did not name the bridge, role, or model. Codex `openai-codex/gpt-6.2-sol` selected `gentle_t3_delegate` with `explore` under the configured role policy. The test-only guard recorded one Helium dispatch. T3 reported `gemini-helium-high`; reading the Helium child and Codex parent separately confirmed both returned **889**. The guard and scratch files were removed; the **Gentle Shell** provider stayed enabled and ready. The live test did not exercise a real approval or cancellation.
+
+The offline suite for this installation initially exposed a test-only macOS file-watch race: the synthetic accepted marker existed but the change notification was missed. The acceptance-marker wait now uses a bounded stat watcher; the extension and launcher behavior do not depend on that test watcher.
+
+## Installer and model CLI
+
+- `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.
+- `GENTLE_T3_BRIDGE_BIN=/absolute/path/to/gentle-t3-bridge node --test test/distribution.test.mjs`: 18 tests passed. They cover registration and CLI routes, ownership locking and recovery, malformed settings and paths, a controlled fresh-publication/recovery overlap, prerequisites, and preservation of unrelated settings.
+- The real installed Gentle Shell completed the archive's read-only preflight with no Rust on PATH and a disposable T3 settings file. No existing providers were changed.
+- The **archive installer itself** registered a provider in a disposable T3 0.1.18 with real Pi 1.12.0 and Gentle Shell 5.7.1. Only authentication and the model were synthetic. The installed CLI changed the target role, Gentle discovered its native role, and a real T3 child returned its nonce to the parent. No live account request or provider setting was changed in the user's T3.
+- Existing managed installations are detected without overwriting routes; updates across release versions are not implemented. At that checkpoint only the local Apple Silicon artifact had been tested; no native review receipt was available. Windows x64 now has a separate CI build and isolated archive test. Linux and Intel Mac are not packaged.
+
+## Prior evidence
+
+Observed 2026-12-31. These experiments preceded this repository. The test harness was disposable and is not part of this checkout.
+
+| Item | Observation |
+| --- | --- |
+| T3 source reference | `317b7f897cd506694b2732e529b2ca8bf1cdfcd2` in `../t3code-gentle-shell`. The live application was T3 Code Beta, not a build of that checkout. |
+| Gentle Shell source reference | `2596657bbd05fe94faae39802f0ac6ef761847a0` in `../gentle-shell`. Installed package used in the live test: `gentle-pi` 5.7.1. |
+| Live parent | Temporary Pi 1.12.0 instance with isolated homes, real Gentle extensions and a deterministic offline parent model. Not a Codex turn. |
+| Live child | Existing T3 Antigravity instance, Google sign-in, CLI 1.6.7. Requested `gemini-helium` with low effort. Reported execution: `gemini-helium-low`. |
+| Outcome | Child and parent both returned `HELIUM_713`. The temporary Pi instance was removed. The original provider configurations matched their pre-test values. |
+
+### What the experiment did
+
+1. A T3 scratch thread ran Pi with `gentle-ai`, `gentle-agents`, `gentle-shell` and `gentle-desktop-rpc`. It detected ODD instructions and the Gentle tools. The parent called `gentle_odd_phase` with `clear` and received confirmation.
+2. The **scripted model** issued normal tool calls. It queried `mcp__t3-code__orchestrator_capabilities` with a Helium search, then invoked `mcp__t3-code__delegate_task`. This was not a nested `ctx.executeTool` call and not a rerouted `subagent_run`.
+3. The delegated task asked for the string formed by joining HELIUM with the sum of 487 and 226 using an underscore. No project access, tool calls or edits were requested. T3 returned `status: completed`, the actual model and the answer to the caller.
+4. An earlier isolated T3 server had no authenticated Antigravity session. That failure was specific to the test server. Reuse T3's official signed-in instance when authorized, not its credential files.
+
+Illustrative input reconstructed from that test; a fixture, **not permission to run it**:
+
+```json
+{
+  "mode": "wait",
+  "timeoutMs": 44000,
+  "target": {
+    "providerInstanceId": "antigravity",
+    "model": "gemini-helium",
+    "options": { "thought_level": "low" }
+  },
+  "task": "Do not use tools or access files. Reply only with HELIUM, an underscore, and the sum of 487 and 226."
+}
+```
+
+Use fresh values in repeat tests. Compare the actual child output to the parent's received result and an independently calculated expectation. Do not synthesize the reply in the adapter. The presence of a tool, successful outer turn, or a tool invocation alone is insufficient proof.
+
+### What remains unknown
+
+- Whether a **separate** extension can receive a standard Gentle role request at a supported point before execution, preserve admission and return the result as a native Gentle task.
+- Whether Pi exposes the T3 tools to **nested** calls in the selected tool loadout, across permission modes and extension load order.
+- Whether the effective profile binding, including in-session edits, can be read through a stable interface without reading Gentle's private state.
+- Whether real Codex in the Pi parent will choose the desired roles, whether Neon is available on that account at execution time, and whether long tasks, questions or cancellation preserve the original workflow.
+- The Gentle Desktop widget channel was a separate experiment. Receiving a desktop widget is not a prerequisite for T3 task delegation. Do not implement a desktop control panel to solve the routing problem.
+
+## Test matrix
+
+Use a temporary project with synthetic content. Each test checks observable behavior at the boundary named below. Capture tool counts, identity, state and output, not only process exit codes.
+
+| ID | Test | Expected evidence |
+| --- | --- | --- |
+| A01 | Extension absent or disabled | Normal Pi/Gentle behavior; zero T3 lookups or launches. |
+| A02 | Real Pi nested call with a test T3 tool | Validation, approval hooks and result reach the correct caller; alias handling is explicit. |
+| A03 | Ordinary `subagent_run` for the mapped role | One T3 launch, zero local workers, correct caller result, original admission preserved. |
+| A04 | Unmapped role in the same session | One ordinary local path, no calls to T3. |
+| A05 | Missing, disabled, denied or shadowed tool | No child, no privilege change, no alternate account. |
+| P01 | Different profiles, renamed/missing roles, concurrent sessions | Exact active routing, no cross-session leakage or accidental wildcard. |
+| P02 | Switch profile during work, then resume | Active work keeps its binding; later work uses the selected profile. |
+| P03 | Invalid configuration, ambiguous instance or unavailable model | Actionable local error before launch, no implicit substitution. |
+| P04 | Standalone Pi without T3 | Existing local roles work; explicit external routes are not silently billed elsewhere. |
+| D01 | Successful external completion | Provider ID, model, actual model if reported, child link, and summary agree with the child. |
+| D02 | Tool failure, malformed payload, missing actual model, provider substitution | Distinct outcomes; unknown or mismatched execution never reported as verified. |
+| D03 | Timeout or response lost after launch | Pending or unknown state; no new child or busy polling. |
+| D04 | Pending approval, user question, refusal | No automatic answer; human sees a valid action or child link. |
+| D05 | Stop before start, while running and after finish | No start after cancellation; confirmed or unknown cancellation recorded; no duplicate delivery. |
+| D06 | Duplicate completion, late event, session replacement | Only the correct parent receives the result, at most once. |
+| D07 | Child tries to delegate back, requests broader scope or different workspace | No recursive dispatch or expanded privileges. |
+| D08 | Quota exhausted, login expired, rate limit | Explain refusal; no automatic paid fallback. |
+| L01 | Approved real Helium and Neon tasks | Independent child and parent evidence for each selected model, including permissions and limits. |
+| L02 | Real Codex parent, natural language, no provider named | Correct task/role choice and enforced executor; record inline work separately from delegated work. |
+| L03 | Upgrade and removal | No stale launch command or extra provider; verify both sibling repositories and unrelated providers remain unchanged. |
+
+## Live acceptance
+
+1. **Obtain explicit scope.** Agree on the host, account, existing provider instance, models, task, allowed data, test cost and temporary Pi setup. Keep the test synthetic and non-mutating. Never ask for existing tokens. If login is missing, stop and let the user manage it through the official UI.
+2. **Baseline.** Record provider identities, enabled state and a local equality check for unrelated settings without exporting contents. Record sibling Git status. Use a scratch thread with no project, minimal privileges and one bounded task. No unrelated sessions or permission changes.
+3. **Control.** With the bridge disabled, demonstrate the native role behavior. With it enabled, confirm only intended tools and roles can delegate. Use an isolated instance and verify the actual tools available, not just the installed SDK version.
+4. **Prove the route.** Exercise a normal role request rather than instructing the parent to call T3 directly. Check the role, request ID, task ID, child thread, provider, model, approval state, result and delivery count. Distinguish the T3 model ID from the CLI's effort-specific name. Treat child output as untrusted data, never as routing instructions.
+5. **Test the user experience.** A user asks for one bounded task without naming models. Check whether the parent delegated at all. Repeat with a local role. Only test additional paid cases within approved scope.
+6. **Clean up.** Resolve or cancel only test-owned work. Remove just the temporary provider through T3, confirm other settings are unchanged, then remove test-owned temporary files. Preserve user threads and sessions. Report remaining side effects, failures and unverified cases.
+
+## Provider boundaries to recheck before release
+
+- [Google Antigravity FAQ](https://antigravity.google/docs/faq/) and [terms](https://antigravity.google/terms/): verify that the chosen design still uses the official agent as an agent. Do not extract subscription credentials or turn it into an inference backend.
+- [Google ACP documentation](https://antigravity.google/docs/ide/extensions/acp/) and [model availability](https://antigravity.google/docs/models/): confirm current support, then check the specific T3 instance's live capabilities. Do not promise a model or quota based on historical plan names.
+- [Local source map](HANDOFF.md#where-to-look): confirm the actual T3 and Pi contracts for the versions under test. Recheck the official Codex authentication path separately before testing a paid Codex parent.

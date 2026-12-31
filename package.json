@@ -1,0 +1,16 @@
+{
+  "name": "gentle-t3-bridge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "files": ["src"],
+  "scripts": {
+    "test": "sh test/offline.sh"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "1.12.0"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}

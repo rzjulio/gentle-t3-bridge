@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pi = realpathSync(process.env.PI_BIN);
+const gentle = realpathSync(process.env.GENTLE_PACKAGE_DIR);
+const manifest = JSON.parse(readFileSync(join(here, "../package.json"), "utf8"));
+const piManifest = JSON.parse(readFileSync(join(dirname(pi), "../../package.json"), "utf8"));
+const gentleManifest = JSON.parse(readFileSync(join(gentle, "package.json"), "utf8"));
+assert.equal(piManifest.name, "@earendil-works/pi-coding-agent");
+assert.equal(piManifest.version, manifest.peerDependencies[piManifest.name]);
+assert.equal(gentleManifest.name, "gentle-pi");
+assert.equal(gentleManifest.version, "5.7.1");
+
+const call = (name, args = {}) => ({ name, args });
+const resultText = event => event?.result?.content?.map(item => item.text).join("\n");
+const ended = (events, name) => events.find(event => event.type === "tool_execution_end" && event.toolName === name);
+
+async function session(t, extensions, env = {}) {
+  const root = mkdtempSync(join(tmpdir(), "gt3-"));
+  const home = join(root, "home"), agent = join(root, "agent"), cwd = join(root, "workspace");
+  for (const path of [home, join(agent, "extensions"), cwd, join(root, "tmp")]) mkdirSync(path, { recursive: true });
+  const trace = join(root, "trace");
+  writeFileSync(trace, "");
+  copyFileSync(join(here, "fixtures/model.ts"), join(agent, "extensions/model.ts"));
+  const child = spawn(process.execPath, [pi, "--mode", "rpc", "--model", "offline-probe/scripted",
+    ...extensions.flatMap(path => ["-e", path])], {
+    cwd, env: { HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
+      XDG_CACHE_HOME: join(home, "cache"), PI_CODING_AGENT_DIR: agent, TMPDIR: join(root, "tmp"),
+      PATH: [dirname(process.execPath), dirname(process.env.PI_BIN), "/usr/bin", "/bin"].join(":"),
+      PROBE_TRACE: trace, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const closed = once(child, "close");
+  t.after(async () => {
+    child.stdin.end();
+    const kill = setTimeout(() => child.kill("SIGKILL"), 2000);
+    try { await closed; } finally { clearTimeout(kill); rmSync(root, { recursive: true, force: true }); }
+  });
+  const launches = () => readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  async function waitForLaunch(nonce) {
+    const deadline = AbortSignal.timeout(10000);
+    await new Promise((resolve, reject) => {
+      const finish = error => {
+        unwatchFile(trace, check);
+        deadline.removeEventListener("abort", expire);
+        error ? reject(error) : resolve();
+      };
+      const check = () => { if (launches().some(entry => entry.nonce === nonce)) finish(); };
+      const expire = () => finish(new Error("Worker did not start: " + nonce + "\n"
+        + JSON.stringify(launches()) + "\n" + stderr));
+      watchFile(trace, { interval: 25 }, check);
+      deadline.addEventListener("abort", expire, { once: true });
+      check();
+    });
+  }
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
+  const events = [];
+  let changed;
+  createInterface({ input: child.stdout }).on("line", line => {
+    events.push(JSON.parse(line));
+    changed?.();
+  });
+  child.on("close", () => changed?.());
+  async function until(predicate, from = 0) {
+    const deadline = AbortSignal.timeout(12000);
+    while (true) {
+      const found = events.slice(from).find(predicate);
+      if (found) return found;
+      assert.equal(child.exitCode, null, stderr);
+      assert.equal(child.signalCode, null, stderr);
+      await new Promise((resolve, reject) => {
+        const timeout = () => reject(new Error("Pi event timed out: " + stderr + "\n" + JSON.stringify(events.slice(-6).map(event => [event.type, event.toolName, event.command]))));
+        deadline.throwIfAborted();
+        deadline.addEventListener("abort", timeout, { once: true });
+        changed = () => { deadline.removeEventListener("abort", timeout); resolve(); };
+      });
+    }
+  }
+  let next = 0;
+  const send = async (type, args = {}) => {
+    const id = String(++next);
+    child.stdin.write(JSON.stringify({ id, type, ...args }) + "\n");
+    const response = await until(event => event.type === "response" && event.id === id);
+    assert.equal(response.success, true, JSON.stringify(response));
+    return response.data;
+  };
+  await send("get_state");
+  return {
+    cwd, send, until, events, pid: child.pid,
+    launches, waitForLaunch,
+    async turn(...calls) {
+      const start = events.length;
+      await send("prompt", { message: "PROBE " + JSON.stringify(calls) });
+      await until(event => event.type === "agent_settled", start);
+      return events.slice(start);
+    },
+  };
+}
+
+test("offline launcher denies IP listeners and connections", async t => {
+  const socket = createServer();
+  t.after(() => socket.close());
+  socket.listen(0, "127.0.0.1");
+  const [error] = await once(socket, "error");
+  assert.match(error.code, /^(EACCES|EPERM)$/);
+  const client = connect(1, "127.0.0.1");
+  t.after(() => client.destroy());
+  const [connectError] = await once(client, "error");
+  assert.match(connectError.code, /^(EACCES|EPERM)$/);
+});
+
+test("real Pi preserves nested result, IDs and permission checks", async t => {
+  const rpc = await session(t, [join(here, "fixtures/nested.ts")]);
+  const events = await rpc.turn(call("probe_nested", { scenario: "allow" }));
+  const outer = ended(events, "probe_nested");
+  const child = ended(events, "probe_delegate");
+  assert.equal(outer?.isError, false);
+  assert.equal(resultText(outer), "T3 result: probe-nonce");
+  assert.equal(child?.parentToolCallId, outer.toolCallId);
+  assert.equal(child.toolCallId, outer.toolCallId + "/2");
+  assert.equal(ended(events, "probe_capabilities")?.isError, false);
+
+  assert.deepEqual(rpc.launches(), [{ launch: "t3" }]);
+  for (const scenario of ["deny", "invalid", "missing", "model-only"]) {
+    const observed = await rpc.turn(call("probe_nested", { scenario }));
+    assert.match(resultText(ended(observed, "probe_nested")) ?? "", /^Rejected:/, scenario);
+    assert.deepEqual(rpc.launches(), [{ launch: "t3" }], scenario);
+  }
+});
+
+const bridge = process.env.GENTLE_T3_PACKAGE_DIR ?? join(here, "..");
+const gentleAgents = join(gentle, "extensions/gentle-agents.ts");
+
+test("extension-off control: Gentle discovers roles and runs one native worker", async t => {
+  const rpc = await session(t, [gentleAgents]);
+  installRoles(rpc.cwd);
+  const listed = await rpc.turn(call("subagent_list_agents"));
+  assert.match(resultText(ended(listed, "subagent_list_agents")) ?? "", /probe_local/);
+  const details = await runNative(rpc, "probe_local", "PROBE_CHILD_baseline");
+  const status = await rpc.turn(call("subagent_status", { task_id: details.taskId }));
+  assert.match(resultText(ended(status, "subagent_status")) ?? "", /completed/i);
+  const result = await rpc.turn(call("subagent_result", { task_id: details.taskId }));
+  assert.match(resultText(ended(result, "subagent_result")) ?? "", /PROBE_CHILD_baseline/);
+  assert.deepEqual(rpc.launches().map(launch => launch.nonce), ["PROBE_CHILD_baseline"]);
+  assert.notEqual(rpc.launches()[0].pid, rpc.pid);
+});
+
+function installRoles(cwd) {
+  const dir = join(cwd, ".pi", "agents");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["probe_local", "probe_mapped"]) {
+    writeFileSync(join(dir, name + ".md"), [
+      "---", "name: " + name, "description: Synthetic read-only test role",
+      "tools: read", "model: offline-probe/scripted", "---", "Return the synthetic nonce.", "",
+    ].join("\n"));
+  }
+}
+
+async function runNative(rpc, agent, nonce) {
+  const events = await rpc.turn(call("subagent_run", { agent, task: nonce, mode: "task" }));
+  const event = ended(events, "subagent_run");
+  assert.equal(event?.isError, false, JSON.stringify(events.slice(-6)));
+  assert.match(resultText(event) ?? "", new RegExp(nonce), JSON.stringify(event));
+  const details = event.result.details.gentleAgents;
+  assert.equal(details?.status, "completed", JSON.stringify(details));
+  assert.equal(details.agent, agent);
+  assert.ok(details.taskId);
+  return details;
+}
+
+test("ordinary requests still dispatch natively; blocking cannot return a native task", async t => {
+  const rpc = await session(t, [gentleAgents, bridge, join(here, "fixtures/observe.ts")]);
+  installRoles(rpc.cwd);
+
+  await runNative(rpc, "probe_mapped", "PROBE_CHILD_mapped");
+  await runNative(rpc, "probe_local", "PROBE_CHILD_local");
+  const blocked = ended(await rpc.turn(call("subagent_run", {
+    agent: "probe_mapped", task: "PROBE_CHILD_blocked", mode: "task",
+  })), "subagent_run");
+  assert.equal(blocked?.isError, true);
+  assert.match(resultText(blocked) ?? "", /Offline observer blocked dispatch/);
+  assert.equal(blocked.result.details?.gentleAgents?.taskId, undefined);
+  const trace = rpc.launches();
+  assert.deepEqual(trace.filter(entry => entry.observed).map(entry => entry.observed),
+    ["PROBE_CHILD_mapped", "PROBE_CHILD_local", "PROBE_CHILD_blocked"]);
+  assert.deepEqual(trace.filter(entry => entry.pid).map(entry => entry.nonce),
+    ["PROBE_CHILD_mapped", "PROBE_CHILD_local"]);
+  assert.equal(trace.some(entry => entry.launch === "t3"), false);
+});
+
+test("abort reaches an in-flight native Gentle worker and leaves a cancelled task", async t => {
+  const rpc = await session(t, [gentleAgents]);
+  installRoles(rpc.cwd);
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([call("subagent_run", {
+    agent: "probe_local", task: "PROBE_CHILD_cancel WAIT_FOR_ABORT", mode: "task",
+  })]) });
+  await rpc.waitForLaunch("PROBE_CHILD_cancel");
+  await rpc.send("abort");
+  await rpc.until(event => event.type === "agent_settled", start);
+  const finished = ended(rpc.events.slice(start), "subagent_run");
+  const id = finished?.result?.details?.gentleAgents?.taskId;
+  assert.ok(id, JSON.stringify(finished));
+  const status = ended(await rpc.turn(call("subagent_status", { task_id: id })), "subagent_status");
+  assert.match(resultText(status) ?? "", /cancelled/i);
+  assert.deepEqual(rpc.launches().map(entry => entry.nonce), ["PROBE_CHILD_cancel"]);
+});
+
+const hostFixture = join(here, "fixtures/t3-host.ts");
+const bridgeTool = "gentle_t3_delegate";
+const routeEnv = () => ({
+  GENTLE_T3_BRIDGE_BIN: process.env.GENTLE_T3_BRIDGE_BIN,
+  GENTLE_T3_ROUTES: "explore\tprobe-instance\tprobe-model",
+  T3_PI_MCP_EXTENSION_PATH: hostFixture,
+});
+
+test("explicit Rust route reaches the pinned T3 tools once; native Gentle stays local", async t => {
+  const rpc = await session(t, [gentleAgents, bridge, hostFixture], routeEnv());
+  installRoles(rpc.cwd);
+  const events = await rpc.turn(call(bridgeTool, { role: "explore", task: "T3 synthetic task" }));
+  const outcome = ended(events, bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+  assert.match(resultText(outcome), /fixture result/);
+  assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+    launch: "t3", task: "T3 synthetic task", provider: "probe-instance", model: "probe-model",
+  }]);
+  const denied = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "fixture-denied" })), bridgeTool);
+  assert.equal(denied?.isError, true);
+  assert.match(resultText(denied), /fixture host denial/);
+  const unmapped = ended(await rpc.turn(call(bridgeTool, { role: "missing", task: "not dispatched" })), bridgeTool);
+  assert.equal(unmapped?.isError, true);
+  assert.match(resultText(unmapped), /No route/);
+  await runNative(rpc, "probe_local", "PROBE_CHILD_bridgelocal");
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 1);
+  assert.equal(rpc.launches().filter(entry => entry.capabilities).length, 2);
+  assert.deepEqual(rpc.launches().filter(entry => entry.pid).map(entry => entry.nonce), ["PROBE_CHILD_bridgelocal"]);
+});
+
+test("tool names alone cannot authorize dispatch", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), T3_PI_MCP_EXTENSION_PATH: join(here, "fixtures/nested.ts"),
+  });
+  const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "not dispatched" })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.match(resultText(outcome), /T3 host tool is unavailable/);
+  assert.deepEqual(rpc.launches(), []);
+});
+
+test("T3 outcomes distinguish pending work, missing execution evidence and failure", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  const cases = [
+    ["fixture-wait", "pending", false],
+    ["fixture-approval", "human_action", false],
+    ["fixture-nested", "pending", false],
+    ["fixture-unknown", "unconfirmed", true],
+    ["fixture-mismatch", "unconfirmed", true],
+    ["fixture-no-model", "completed", false],
+    ["fixture-cancelled", "cancelled", true],
+    ["fixture-failed", "failed", true],
+  ];
+  const keys = new Set();
+  for (const [task, state, isError] of cases) {
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+    assert.equal(outcome?.isError, isError, task);
+    const receipt = outcome.result.details?.gentleT3;
+    assert.equal(receipt?.state, state, task);
+    assert.match(receipt.requestId, /^gentle-t3:/);
+    keys.add(receipt.requestId);
+    if (task === "fixture-no-model") assert.equal(receipt.executedModel, null);
+    if (task === "fixture-wait") assert.equal(receipt.next, "Completion wakes this thread. Do not poll.");
+  }
+  assert.equal(keys.size, cases.length);
+  assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.task),
+    cases.map(([task]) => task));
+});
+
+test("a receipt survives resuming its Pi session but is not visible from another session", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  const state = await rpc.send("get_state");
+  const done = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "fixture-wait" })), bridgeTool);
+  const requestId = done?.result?.details?.gentleT3?.requestId;
+  assert.ok(requestId);
+  assert.ok(state.sessionFile);
+  await rpc.send("new_session");
+  const absent = ended(await rpc.turn(call("gentle_t3_receipt", { requestId })), "gentle_t3_receipt");
+  assert.equal(absent?.isError, true);
+  assert.match(resultText(absent), /No bridge receipt in this session/);
+  await rpc.send("switch_session", { sessionPath: state.sessionFile });
+  const recovered = ended(await rpc.turn(call("gentle_t3_receipt", { requestId })), "gentle_t3_receipt");
+  assert.equal(recovered?.isError, false);
+  assert.equal(recovered.result.details.gentleT3.state, "pending");
+  assert.equal(recovered.result.details.gentleT3.requestId, requestId);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 1);
+});
+
+test("operator profiles keep their driver and typed options and reject unsupported models before launch", async t => {
+  const env = {
+    ...routeEnv(), GENTLE_T3_PROFILE: "mixed",
+    GENTLE_T3_ROUTES: [
+      "gentle-t3-routes/v1",
+      "mixed\texplore\tprobe-instance\tantigravity\tprobe-model\tthought_level=str:low\tflag=bool:false",
+      "mixed\twrong-option\tprobe-instance\tantigravity\tprobe-model\tflag=str:false",
+      "mixed\twrong-driver\tprobe-instance\tpi\tprobe-model",
+      "mixed\tmissing-model\tprobe-instance\tantigravity\tabsolutely-missing",
+      "other\texplore\tprobe-instance\tpi\tprobe-model",
+    ].join("\n"),
+  };
+  const [rpc, other] = await Promise.all([
+    session(t, [bridge, hostFixture], env),
+    session(t, [bridge, hostFixture], { ...env, GENTLE_T3_PROFILE: "other" }),
+  ]);
+  const execute = (session, role, task) => session.turn(call(bridgeTool, { role, task }))
+    .then(events => ended(events, bridgeTool));
+  const accepted = await execute(rpc, "explore", "fixture-profile");
+  assert.equal(accepted?.isError, false, JSON.stringify(accepted));
+  assert.equal((await execute(other, "explore", "fixture-profile")).isError, true);
+  for (const role of ["wrong-option", "wrong-driver", "missing-model"]) {
+    const denied = await execute(rpc, role, "no launch");
+    assert.equal(denied?.isError, true, role);
+    assert.match(resultText(denied), /not eligible/, role);
+  }
+  assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.task), ["fixture-profile"]);
+  assert.equal(other.launches().some(entry => entry.launch === "t3"), false);
+});
+
+test("aborting the bridge wait neither retries nor claims the T3 task cancelled", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  const homeState = await rpc.send("get_state");
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([call(bridgeTool, {
+    role: "explore", task: "fixture-abort",
+  })]) });
+  await rpc.waitForLaunch("fixture-accepted");
+  await rpc.send("abort");
+  await rpc.until(event => event.type === "agent_settled", start);
+
+  const entries = readFileSync(homeState.sessionFile, "utf8").trim().split("\n").map(JSON.parse)
+    .filter(entry => entry.customType === "gentle-t3-dispatch/v1");
+  assert.equal(entries[0]?.data.state, "dispatching");
+  const requestId = entries[0].data.requestId;
+  const snapshot = ended(await rpc.turn(call("gentle_t3_receipt", { requestId })), "gentle_t3_receipt");
+  assert.equal(snapshot?.isError, false);
+  assert.ok(["dispatching", "unconfirmed"].includes(snapshot.result.details.gentleT3.state));
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 1);
+  assert.deepEqual(rpc.launches().filter(entry => entry.nonce).map(entry => entry.nonce),
+    ["fixture-accepted", "fixture-signal-aborted"]);
+});
+// Independent boundary probes: not the writer's cases.
+test("catalog ambiguity, cross-provider denial and missing callable tool are fail closed", async t => {
+  for (const variant of ["duplicate-provider", "duplicate-model", "deny-cross", "omit-delegate"]) {
+    const rpc = await session(t, [bridge, hostFixture], { ...routeEnv(), PROBE_HOST_VARIANT: variant });
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "independent boundary" })), bridgeTool);
+    assert.equal(outcome?.isError, true, variant);
+    assert.equal(rpc.launches().filter(x => x.launch === "t3").length, 0, variant);
+  }
+});
+test("host transport exception is unconfirmed, saved once and never retried", async t => {
+  const rpc = await session(t, [bridge, hostFixture], { ...routeEnv(), PROBE_HOST_VARIANT: "throw-after-accept" });
+  const done = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "independent lost response" })), bridgeTool);
+  assert.equal(done?.isError, true);
+  assert.equal(done.result.details.gentleT3.state, "unconfirmed");
+  const requestId = done.result.details.gentleT3.requestId;
+  const snapshot = ended(await rpc.turn(call("gentle_t3_receipt", { requestId })), "gentle_t3_receipt");
+  assert.equal(snapshot.result.details.gentleT3.state, "unconfirmed");
+  assert.equal(rpc.launches().filter(x => x.launch === "t3").length, 1);
+  await rpc.send("new_session");
+  assert.equal(ended(await rpc.turn(call("gentle_t3_receipt", { requestId })), "gentle_t3_receipt").isError, true);
+});
+test("native mapped role stays native despite explicitly configured external mapping", async t => {
+  const rpc = await session(t, [gentleAgents, bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_ROUTES: "probe_mapped\tprobe-instance\tprobe-model\n",
+  });
+  installRoles(rpc.cwd);
+  await runNative(rpc, "probe_mapped", "PROBE_CHILD_independent");
+  assert.equal(rpc.launches().filter(x => x.launch === "t3" || x.capabilities).length, 0);
+});

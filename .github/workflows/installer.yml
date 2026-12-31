@@ -1,0 +1,88 @@
+name: Build bridge installers
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Validate tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Test and build
+        run: |
+          cargo test --locked --offline
+          sh distribution/build.sh
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          tar -xzf dist/*.tar.gz -C "$work"
+          set -- "$work"/*/bin/gentle-t3-bridge
+          GENTLE_T3_BRIDGE_BIN="$1" node --test test/distribution.test.mjs
+          (cd dist && shasum -a 256 -c *.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos-arm64
+          path: dist/*
+          if-no-files-found: error
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and test the Windows archive
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF.StartsWith('refs/tags/') -and $env:GITHUB_REF_NAME -ne "v$v") { throw 'Tag and package version differ.' }
+          cargo test --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./distribution/build.ps1
+          $name = "gentle-t3-bridge-$v-windows-x64"
+          $zip = "dist/$name.zip"
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne ((Get-Content -LiteralPath "$zip.sha256") -split ' ')[0]) { throw 'Archive checksum mismatch.' }
+          $work = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
+          Expand-Archive -LiteralPath $zip -DestinationPath $work
+          $env:GENTLE_T3_WINDOWS_BUNDLE = Join-Path $work $name
+          node --test test/windows-distribution.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows-x64
+          path: dist/*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
+      - name: Publish installer and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
