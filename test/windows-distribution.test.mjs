@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -70,4 +70,9 @@ test("Windows archive installs and launches Pi with saved model routes", { skip:
   assert.equal(readFileSync(settings, "utf8"), modified);
   assert.equal(invoke("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
     join(root, "bin/gentle-t3.ps1"), "models", "check", "gentle-ai-explore"]).trim(), "gentle-shell\topenai-codex/gpt-6.1-terra\tpi\tthinking=str:low");
+  assert.equal(invoke("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    join(root, "bin/gentle-t3.ps1"), "uninstall", "--yes"]).trim(), "Uninstalled Gentle T3 Bridge.");
+  assert.equal(existsSync(root), false);
+  assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), baseline);
+  assert.equal(existsSync(join(dir, "server-owner.sqlite")), true);
 });

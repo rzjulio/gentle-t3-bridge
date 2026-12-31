@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import {
   accessSync, chmodSync, copyFileSync, constants, existsSync, lstatSync, mkdirSync,
-  mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -10,6 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const owner = "gentle-t3-bridge/v1";
 const providerId = "gentle-shell";
@@ -153,7 +154,7 @@ function discover(scratch) {
 
 // The supported T3 runtime publishes this state beside settings while it owns
 // the home. Registration is offline: the user must keep T3 closed until done.
-function requireStoppedT3(t3) {
+function requireStoppedT3(t3, uninstalling = false) {
   const path = join(t3, "userdata", "server-runtime.json");
   let raw;
   try { raw = readFileSync(regular(path), "utf8"); }
@@ -169,15 +170,17 @@ function requireStoppedT3(t3) {
   catch (error) {
     if (error.code === "ESRCH") return;
   }
-  fail("Quit T3 Code or stop its server before installing, and keep it closed until installation completes.");
+  fail(uninstalling ? "Quit T3 Code or stop its server before uninstalling, and keep it closed until uninstall completes."
+    : "Quit T3 Code or stop its server before installing, and keep it closed until installation completes.");
 }
 
-function withT3Ownership(t3, register) {
-  requireStoppedT3(t3);
+function withT3Ownership(t3, register, uninstalling = false) {
+  requireStoppedT3(t3, uninstalling);
   // T3 0.1.18 uses an exclusive transaction on this data-free lock file.
   // Never create, replace, or remove it; a new home must be opened in T3 first.
   const path = join(t3, "userdata", "server-owner.sqlite");
-  if (!existsSync(path)) fail("T3 ownership lock was not found. Open this T3 installation once and quit before installing.");
+  if (!existsSync(path)) fail("T3 ownership lock was not found. Open this T3 installation once and quit before "
+    + (uninstalling ? "uninstalling." : "installing."));
   const identity = () => {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile()) fail("Unsupported T3 ownership lock; settings were not changed.");
@@ -191,7 +194,7 @@ function withT3Ownership(t3, register) {
     catch { fail("T3 owns this data directory or could not be locked. Keep T3 closed and try again."); }
     const assertOwned = () => {
       if (identity() !== before) fail("T3 ownership lock was replaced; settings were not changed.");
-      requireStoppedT3(t3);
+      requireStoppedT3(t3, uninstalling);
     };
     assertOwned();
     return register(assertOwned);
@@ -408,6 +411,83 @@ function install(root, t3, args) {
   console.log("Configure models: " + modelCommand(root, shortcut));
 }
 
+function verifyUninstallFiles(root, managed) {
+  const allowed = new Set([...managedFiles, "installation.json", "roles.md", "profile", "routes.tsv", "models-lock.sqlite"]);
+  const dirs = new Set(["bin", "lib", "extension", "extension/src"]);
+  function check(dir, prefix = "") {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (entry.isDirectory() && dirs.has(name)) check(join(dir, entry.name), name + "/");
+      else if (!entry.isFile() || !allowed.has(name)) fail("Unexpected install entry: " + name + ". Nothing removed.");
+    }
+  }
+  if (!lstatSync(root).isDirectory()) fail("The install root is not a managed directory. Nothing removed.");
+  check(root);
+  if (managed.fingerprint !== fingerprint(root)) fail("Managed install files have changed. Nothing removed.");
+}
+
+async function uninstall(root, args, t3Override) {
+  const flags = readOptions(args, [], ["--yes"]);
+  const managed = receipt(root);
+  if (typeof managed.settings !== "string" || !isAbsolute(managed.settings) || !isObject(managed.provider)
+      || managed.provider.config?.binaryPath !== join(root, launcherFile)) {
+    fail("Invalid installation record. Nothing removed.");
+  }
+  const t3 = realpathSync.native(dirname(dirname(managed.settings)));
+  if (managed.settings !== join(t3, "userdata", "settings.json")
+      || (t3Override !== undefined && t3 !== realpathSync.native(t3Override))) {
+    fail("This installation belongs to a different T3 home. Nothing removed.");
+  }
+  if (!flags["--yes"]) {
+    if (!process.stdin.isTTY) fail("Uninstall requires confirmation: rerun with --yes to remove the bridge and its saved profiles.");
+    const input = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      const answer = await input.question("Remove the Gentle T3 Bridge and its saved profiles from " + root + "? [y/N] ");
+      if (!/^y(?:es)?$/i.test(answer.trim())) return console.log("Uninstall cancelled. Nothing removed.");
+    } finally { input.close(); }
+  }
+
+  withT3Ownership(t3, assertOwned => {
+    verifyUninstallFiles(root, managed);
+    const { raw, data } = config(managed.settings);
+    const present = Object.hasOwn(data.providerInstances, providerId);
+    if (present && !isDeepStrictEqual(data.providerInstances[providerId], managed.provider)) {
+      fail("The T3 provider no longer matches this managed installation. Nothing removed.");
+    }
+    const stage = mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-"));
+    const moved = join(stage, "bridge");
+    try {
+      assertOwned();
+      renameSync(root, moved);
+      try {
+        if (present) {
+          delete data.providerInstances[providerId];
+          atomic(managed.settings, JSON.stringify(data, null, 2) + "\n", raw,
+            lstatSync(managed.settings).mode & 0o777, assertOwned);
+        }
+      } catch (error) {
+        if (lstatSync(root, { throwIfNoEntry: false })) fail("Settings were not changed; the bridge files remain at " + moved + ": " + error.message);
+        renameSync(moved, root);
+        throw error;
+      }
+    } finally {
+      if (!existsSync(moved)) rmdirSync(stage);
+    }
+    try {
+      if (!windows && root === defaultRoot) {
+        const shortcut = join(homedir(), ".local/bin/gentle-t3");
+        if (lstatSync(shortcut, { throwIfNoEntry: false })?.isSymbolicLink()
+            && readlinkSync(shortcut) === join(root, cliFile)) unlinkSync(shortcut);
+      }
+      rmSync(moved, { recursive: true });
+      rmdirSync(stage);
+    } catch (error) {
+      fail("The bridge is no longer registered; clean up remaining files at " + stage + ": " + error.message);
+    }
+  }, true);
+  console.log("Uninstalled Gentle T3 Bridge.");
+}
+
 function models(root, [command, ...args]) {
   receipt(root);
   const profileFile = join(root, "profile");
@@ -454,13 +534,14 @@ function models(root, [command, ...args]) {
       atomic(routesFile, after, before);
       return console.log("Routes saved. Start a new Pi session.");
     }
-    fail(usage);
+    fail(modelsUsage);
   } finally {
     lock?.close();
   }
 }
 
-const usage = "Usage: gentle-t3 models tui | list | use PROFILE | check ROLE | set PROFILE ROLE INSTANCE DRIVER MODEL [OPTION...] | remove PROFILE ROLE";
+const modelsUsage = "Usage: gentle-t3 models tui | list | use PROFILE | check ROLE | set PROFILE ROLE INSTANCE DRIVER MODEL [OPTION...] | remove PROFILE ROLE";
+const usage = modelsUsage + "\n       gentle-t3 uninstall [--yes]  Remove the managed bridge and its saved profiles.";
 
 function menu(title, items) {
   const { stdin, stdout } = process;
@@ -599,6 +680,7 @@ function main(args) {
   const command = args.shift();
   if (command === "discover" && args.length === 1) return discover(args[0]);
   if (command === "install") return install(root, realpathSync.native(t3), args);
+  if (command === "uninstall") return uninstall(root, args, options.has("--t3-home") ? t3 : undefined);
   if (command === "models") {
     if (options.has("--t3-home") && receipt(root).settings !== join(realpathSync.native(t3), "userdata", "settings.json")) {
       fail("This installation belongs to a different T3 home; no model settings changed.");

@@ -236,6 +236,53 @@ test("installer does not take over a gentle-t3 later on PATH", t => {
   assert.equal(current.stdout, "other command\n");
 });
 
+test("uninstall removes only the confirmed managed installation and its shortcut", t => {
+  const f = fixture(t);
+  const home = dirname(f.root), bin = join(home, ".local/bin");
+  const root = join(home, ".local/share/gentle-t3");
+  const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` };
+  const setup = spawnSync(process.execPath, [manage.pathname, "--t3-home", f.t3, "install",
+    "--bundle", bundle, "--binary", binary, "--discovery", f.discovery], { env, encoding: "utf8" });
+  assert.equal(setup.status, 0, setup.stderr);
+  const cli = (...args) => spawnSync("gentle-t3", args, { env, encoding: "utf8" });
+  const settingsBefore = readFileSync(f.settings, "utf8");
+  const routes = join(root, "routes.tsv");
+  const routeBefore = readFileSync(routes, "utf8");
+  const refuse = (result, message, expectedSettings = settingsBefore) => {
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+    assert.equal(readFileSync(f.settings, "utf8"), expectedSettings);
+    assert.equal(readFileSync(routes, "utf8"), routeBefore);
+    assert.equal(existsSync(join(bin, "gentle-t3")), true);
+  };
+  refuse(cli("uninstall"), /requires confirmation/);
+  const unknown = join(root, "user-file");
+  writeFileSync(unknown, "keep");
+  refuse(cli("uninstall", "--yes"), /unexpected install entry: user-file/i);
+  assert.equal(readFileSync(unknown, "utf8"), "keep");
+  rmSync(unknown);
+  const runtime = join(f.t3, "userdata/server-runtime.json");
+  writeFileSync(runtime, JSON.stringify({ version: 1, pid: process.pid }));
+  refuse(cli("uninstall", "--yes"), /Quit T3 Code/);
+  rmSync(runtime);
+  const replaced = JSON.parse(settingsBefore);
+  replaced.providerInstances["gentle-shell"].config.binaryPath = "/another/installation";
+  const replacedBytes = JSON.stringify(replaced);
+  writeFileSync(f.settings, replacedBytes);
+  refuse(cli("uninstall", "--yes"), /provider no longer matches/i, replacedBytes);
+  writeFileSync(f.settings, settingsBefore);
+  const result = cli("uninstall", "--yes");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "Uninstalled Gentle T3 Bridge.\n");
+  assert.equal(result.stderr, "");
+  assert.deepEqual(JSON.parse(readFileSync(f.settings, "utf8")), f.baseline);
+  assert.equal(existsSync(root), false);
+  assert.equal(existsSync(join(bin, "gentle-t3")), false);
+  assert.equal(existsSync(join(f.t3, "userdata/server-owner.sqlite")), true);
+  assert.equal(existsSync(join(home, "agent")), true);
+});
+
 test("installer refuses an unmanaged provider collision without changing settings", t => {
   const f = fixture(t);
   const existing = f.baseline;

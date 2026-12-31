@@ -91,4 +91,22 @@ The CLI maintains `routes.tsv` and a separate active-profile file in the bridge 
 
 The [workflow](.github/workflows/installer.yml) builds and tests macOS Apple Silicon and Windows x64 packages. Branch and pull-request builds upload temporary Actions artifacts only. For a pushed `v<version>` tag that matches `Cargo.toml`, the **release** job waits for both builds, downloads their artifacts, and creates one GitHub Release containing the two quick installers, two platform archives, and two SHA-256 files. It does not rebuild or install anything on a user's computer.
 
-Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**. To uninstall, remove the managed **Gentle Shell** provider in T3, then remove the bridge's dedicated `~/.local/share/gentle-t3` or `%LOCALAPPDATA%\gentle-t3` directory if you no longer need its routes. On macOS, also remove `~/.local/bin/gentle-t3` if it is the installer-created link to that bridge. Do not remove the Gentle Shell agent home.
+Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**.
+
+## Uninstall
+
+Quit T3 Code and run the following on macOS:
+
+```sh
+gentle-t3 uninstall
+```
+
+If the short command is not available, use the full path printed by the installer. On Windows, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\gentle-t3\bin\gentle-t3.ps1" uninstall
+```
+
+Confirm at the prompt, or pass `--yes` for unattended use. Uninstall removes the bridge's managed **Gentle Shell** provider from the T3 home recorded at install time, the bridge files and saved profiles, and its matching macOS shortcut. It leaves other providers, T3 data, and the Gentle Shell agent home intact. It refuses to remove an installation with unexpected files or a provider that no longer matches the installation record.
+
+Installers through **v0.1.2** do not include the command. For those versions, remove the managed provider in T3 and remove the dedicated bridge directory and any matching installer-created shortcut manually if you no longer need the profiles.

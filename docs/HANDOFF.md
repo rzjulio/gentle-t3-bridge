@@ -4,7 +4,8 @@ The bridge is a separate Pi extension and Rust resolver. It exposes explicit T3 
 
 ## Current state
 
-- [v0.1.1](https://github.com/rzjulio/gentle-t3-bridge/releases/tag/v0.1.1) ships macOS Apple Silicon and Windows x64 packages and self-contained installers. Both builds and publication passed [CI](https://github.com/rzjulio/gentle-t3-bridge/actions/runs/53034256195). The [README](../README.md#install) is the installation guide.
+- [v0.1.2](https://github.com/rzjulio/gentle-t3-bridge/releases/tag/v0.1.2) ships macOS Apple Silicon and Windows x64 packages and self-contained installers. Both builds and publication passed [CI](https://github.com/rzjulio/gentle-t3-bridge/actions/runs/53043792937). The [README](../README.md#install) is the installation guide.
+- The development installer adds `gentle-t3 uninstall` with confirmation. It validates the managed installation and removes its registration, files, profiles, and macOS shortcut; it does not uninstall T3 or Gentle Shell.
 - The installer source now seeds `economico`, `moderado` (active), and `ultra` with 12 bridge routes each. The default macOS installer exposes `gentle-t3` through `~/.local/bin` without replacing another command; running it with no arguments opens the model TUI. The TUI does not change native Gentle Shell profiles, review or Judgment Day routing, or a running thread's parent model. Existing managed profiles survive a reinstall; in-place upgrades are not implemented.
 - [Verification](VERIFICATION.md#explicit-bridge-verification) records the isolated real T3 path and the live Helium, Neon, and Codex-to-Helium results. Live approval/cancellation and broader runtime compatibility are still unverified.
 - The retained test entry points cover the Rust resolver, distribution, offline Pi integration, and the real T3 release archive. The obsolete npm/Cargo packaging smoke is no longer maintained.

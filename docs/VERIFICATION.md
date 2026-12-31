@@ -93,6 +93,12 @@ The offline suite for this installation initially exposed a test-only macOS file
 - A focused installer test reproduced a shadowed `gentle-t3` when an earlier `PATH` entry contained a symlink followed by `..`. It now passes: the installer prints only its full command, without suggesting a `PATH` reorder, and the shell still finds the original command first.
 - The offline Pi/T3 fixture reads the installed `moderado` routes without overriding them. It records one `gentle-ai-worker` launch on `gentle-shell` for `openai-codex/gpt-6.2-sol` with exactly `thinking: "medium"`. Without the fixture catalog entry, the focused test failed because the route was ineligible; with the catalog entry, it passed.
 
+### Managed uninstall
+
+- The focused macOS distribution test first failed with `Unknown command`, then passed after implementation. It checks non-interactive confirmation, refusal to remove unexpected files or a mismatched provider, refusal while T3 is active, and successful removal of only the managed provider, files, and shortcut in a disposable installation.
+- `node --test test/distribution.test.mjs` (with the resolver path set) passed 25 tests; `cargo test --locked --offline` passed 7, and the pinned offline Pi suite (`npm test`) passed 15. The quick-installer smoke and macOS archive build also passed. A temporary baseline comparison confirmed unchanged exit status, stdout, and stderr for install while T3 is active and for the invalid `models uninstall --yes` invocation. An initial comparison fixture used the symlinked Node path and was rejected; using the resolved Node executable passed the comparison.
+- `node --check test/windows-distribution.test.mjs` passed. The Windows uninstall fixture was updated but not executed on this macOS host. No live installations were removed.
+
 ### v0.1.1 release baseline
 
 - `sh distribution/build.sh` builds the macOS Apple Silicon archive and its SHA-256 file. Rust and Cargo run on the build machine only. The destination uses the Node and Pi reported by the existing Gentle Shell launcher.
