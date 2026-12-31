@@ -272,6 +272,25 @@ test("uninstall removes only the confirmed managed installation and its shortcut
   writeFileSync(f.settings, replacedBytes);
   refuse(cli("uninstall", "--yes"), /provider no longer matches/i, replacedBytes);
   writeFileSync(f.settings, settingsBefore);
+  // Inject a file after the first scan, just as the directory is moved for uninstall.
+  const hook = join(home, "late-file.mjs");
+  writeFileSync(hook, `
+    import fs from "node:fs";
+    import { join } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(root)}) fs.writeFileSync(join(from, "late-user-file"), "keep");
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+  const raced = spawnSync("gentle-t3", ["uninstall", "--yes"], {
+    env: { ...env, NODE_OPTIONS: `--import=${JSON.stringify(hook)}` }, encoding: "utf8",
+  });
+  refuse(raced, /unexpected install entry: late-user-file/i);
+  assert.equal(readFileSync(join(root, "late-user-file"), "utf8"), "keep");
+  rmSync(join(root, "late-user-file"));
   const result = cli("uninstall", "--yes");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Uninstalled Gentle T3 Bridge.\n");

@@ -414,16 +414,20 @@ function install(root, t3, args) {
 function verifyUninstallFiles(root, managed) {
   const allowed = new Set([...managedFiles, "installation.json", "roles.md", "profile", "routes.tsv", "models-lock.sqlite"]);
   const dirs = new Set(["bin", "lib", "extension", "extension/src"]);
+  const files = [], directories = [];
   function check(dir, prefix = "") {
+    directories.push(dir);
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const name = prefix + entry.name;
-      if (entry.isDirectory() && dirs.has(name)) check(join(dir, entry.name), name + "/");
-      else if (!entry.isFile() || !allowed.has(name)) fail("Unexpected install entry: " + name + ". Nothing removed.");
+      const name = prefix + entry.name, path = join(dir, entry.name);
+      if (entry.isDirectory() && dirs.has(name)) check(path, name + "/");
+      else if (entry.isFile() && allowed.has(name)) files.push(path);
+      else fail("Unexpected install entry: " + name + ". Nothing removed.");
     }
   }
   if (!lstatSync(root).isDirectory()) fail("The install root is not a managed directory. Nothing removed.");
   check(root);
   if (managed.fingerprint !== fingerprint(root)) fail("Managed install files have changed. Nothing removed.");
+  return { files, directories };
 }
 
 async function uninstall(root, args, t3Override) {
@@ -456,10 +460,12 @@ async function uninstall(root, args, t3Override) {
     }
     const stage = mkdtempSync(join(dirname(root), ".gentle-t3-uninstall-"));
     const moved = join(stage, "bridge");
+    let contents;
     try {
       assertOwned();
       renameSync(root, moved);
       try {
+        contents = verifyUninstallFiles(moved, managed);
         if (present) {
           delete data.providerInstances[providerId];
           atomic(managed.settings, JSON.stringify(data, null, 2) + "\n", raw,
@@ -479,7 +485,8 @@ async function uninstall(root, args, t3Override) {
         if (lstatSync(shortcut, { throwIfNoEntry: false })?.isSymbolicLink()
             && readlinkSync(shortcut) === join(root, cliFile)) unlinkSync(shortcut);
       }
-      rmSync(moved, { recursive: true });
+      for (const file of contents.files) unlinkSync(file);
+      for (const dir of contents.directories.reverse()) rmdirSync(dir);
       rmdirSync(stage);
     } catch (error) {
       fail("The bridge is no longer registered; clean up remaining files at " + stage + ": " + error.message);
