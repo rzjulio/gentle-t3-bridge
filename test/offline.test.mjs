@@ -524,6 +524,45 @@ test("a new chat reloads the global profile from the managed installation", asyn
   assert.equal(second.result.details?.gentleT3?.requestedModel, "probe-model-2");
 });
 
+test("managed changes require fresh approval without replacing the pinned destination", async t => {
+  const root = mkdtempSync(join(tmpdir(), "gt3-fresh-approval-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model-2";
+  const changed = routes.replace("probe-model\n", "probe-model-2\n");
+  const table = join(root, "routes.tsv"), profile = join(root, "profile"), pending = join(root, "pending");
+  const trigger = join(root, "trigger.mjs");
+  // Change the operator table inside Pi's capability tool hook, after bridge preflight.
+  writeFileSync(trigger, `import { existsSync, renameSync } from "node:fs";
+    export default pi => pi.on("tool_call", event => {
+      if (event.toolName === "mcp__t3-code__orchestrator_capabilities" && existsSync(${JSON.stringify(pending)}))
+        renameSync(${JSON.stringify(pending)}, ${JSON.stringify(table)});
+    });`);
+  writeFileSync(table, routes);
+  writeFileSync(profile, "moderado\n");
+  const rpc = await session(t, [bridge, hostFixture, trigger], { ...routeEnv(), GENTLE_T3_MANAGED_ROOT: root }, false);
+  const run = async () => ended(await rpc.turn(call(bridgeTool, { role: "explore", task: "fixture-fresh-approval" })), bridgeTool);
+  const assertPinned = async () => assert.equal((await run())?.result.details.gentleT3?.requestedModel, "probe-model");
+  await assertPinned();
+  for (const [file, contents, capabilityCalls] of [[profile, "ultra\n", 0], [table, changed, 0], [pending, changed, 1]]) {
+    writeFileSync(table, routes);
+    writeFileSync(profile, "moderado\n");
+    writeFileSync(file, contents);
+    const before = rpc.launches().length;
+    const outcome = await run();
+    assert.equal(outcome?.isError, true, file);
+    assert.equal(resultText(outcome), "Bridge destination was not approved.");
+    assert.deepEqual(rpc.launches().slice(before), capabilityCalls ? [{ capabilities: "probe-model" }] : []);
+    assert.match(rpc.confirmations().at(-1).message, /explore.*probe-instance.*"probe-model"/);
+    if (file === pending) {
+      writeFileSync(table, routes);
+      writeFileSync(pending, changed);
+    }
+    rpc.answers.push(true);
+    await assertPinned();
+  }
+});
+
 test("an environment-based resolver under a bin directory stays unmanaged", async t => {
   const root = mkdtempSync(join(tmpdir(), "gt3-manual-bin-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -739,6 +778,34 @@ test("a pre-upgrade fork initializes without its archived source and reopens", a
   await legacy.send("fork", { entryId: entries.find(entry => entry.message?.role === "user").id });
   await legacy.turn();
   const { sessionFile: forkFile } = await legacy.send("get_state");
+  renameSync(sessionFile, sessionFile + ".archived");
+  const request = call(bridgeTool, { role: "explore", task: "fixture-legacy-fork" });
+  for (let i = 0; i < 2; i++) {
+    const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+    await rpc.send("switch_session", { sessionPath: forkFile });
+    assert.equal(ended(await rpc.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
+    assert.deepEqual(rpc.confirmations(), []);
+  }
+});
+
+test("a copied dispatch receipt does not block legacy fork initialization or reopen", async t => {
+  const legacy = await session(t, []);
+  await legacy.turn();
+  const { sessionFile, sessionId } = await legacy.send("get_state");
+  const source = readFileSync(sessionFile, "utf8").trimEnd();
+  const receipt = { type: "custom", customType: "gentle-t3-dispatch/v1", id: "ab123456",
+    parentId: JSON.parse(source.split("\n").at(-1)).id, timestamp: new Date().toISOString(),
+    data: { sessionId, requestId: "gentle-t3:00000000-0000-4000-8000-000000000000", role: "explore",
+      providerInstanceId: "probe-instance", requestedModel: "probe-model", state: "completed" } };
+  await legacy.send("new_session");
+  writeFileSync(sessionFile, source + "\n" + JSON.stringify(receipt) + "\n");
+  await legacy.send("switch_session", { sessionPath: sessionFile });
+  await legacy.turn();
+  const { entries } = await legacy.send("get_entries");
+  await legacy.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+  await legacy.turn();
+  const { sessionFile: forkFile } = await legacy.send("get_state");
+  assert.ok((await legacy.send("get_entries")).entries.some(entry => entry.id === receipt.id));
   renameSync(sessionFile, sessionFile + ".archived");
   const request = call(bridgeTool, { role: "explore", task: "fixture-legacy-fork" });
   for (let i = 0; i < 2; i++) {

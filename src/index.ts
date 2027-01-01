@@ -106,7 +106,6 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   const managedRoot = canonical(process.env.GENTLE_T3_MANAGED_ROOT);
   const t3Path = canonical(process.env.T3_PI_MCP_EXTENSION_PATH);
   const sessionGlobalConfigs = new WeakMap<object, SessionConfig>();
-  const operatorConfigs = new WeakSet<SessionConfig>();
 
   function managedInstallRoot(): string | undefined {
     if (managedRoot) return managedRoot;
@@ -158,7 +157,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
           if (readSessionConfig(entries, current)?.forkSource === parent
             && readProfileOverride(entries, current) !== undefined) return current;
           if (!entries.some(entry => entry.type === "custom"
-            && [configEntry, profileEntry, receiptEntry].includes(entry.customType)))
+            && [configEntry, profileEntry].includes(entry.customType)))
             return Object.assign(current, { legacySource: parent });
         } catch { /* Malformed checkpoints are not usable. */ }
         return;
@@ -220,7 +219,6 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         return;
       }
     }
-    if (global?.routes === config.routes && global.profile === config.profile) operatorConfigs.add(config);
     sessionGlobalConfigs.set(header, config);
     return config;
   }
@@ -534,9 +532,14 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       target ??= inheritedTarget(payload(catalog?.result));
       if (!target) return failure("The current parent model is unavailable for delegation.");
       const optionsForApproval = target.options ?? payload(catalog?.result)?.inheritedOptions;
-      if ((!operatorConfigs.has(config) || state.override !== undefined) && (optionsForApproval === undefined || !await confirm(ctx,
-        "Approve saved Gentle T3 destination?", JSON.stringify({ role, ...target, options: optionsForApproval }), signal)))
-        return failure("Bridge destination was not approved.");
+      const needsApproval = () => {
+        const current = readGlobalConfig();
+        return state.override !== undefined || current?.routes !== config.routes || current.profile !== config.profile;
+      };
+      const approve = () => optionsForApproval !== undefined && confirm(ctx,
+        "Approve saved Gentle T3 destination?", JSON.stringify({ role, ...target, options: optionsForApproval }), signal);
+      const initiallyNeedsApproval = needsApproval();
+      if (initiallyNeedsApproval && !await approve()) return failure("Bridge destination was not approved.");
       if (signal?.aborted || header !== ctx.sessionManager.getHeader()) return failure("Bridge request was interrupted.");
       catalog ??= await ctx.executeTool(capabilities, { search: target.model }, { signal });
       if (catalog.isError) return { ...catalog.result, isError: true };
@@ -549,6 +552,8 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       if (!eligible(payload(catalog.result), target)) {
         return failure("The configured provider and model are not eligible for T3 delegation.");
       }
+      // The operator may have changed the global selection while capabilities were loading.
+      if (!initiallyNeedsApproval && needsApproval() && !await approve()) return failure("Bridge destination was not approved.");
       if (signal?.aborted || header !== ctx.sessionManager.getHeader() || !trusted(ctx, delegate)) {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
