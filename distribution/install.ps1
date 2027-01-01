@@ -71,9 +71,16 @@ try {
         '--binary', $binary, '--discovery', (Join-Path $scratch 'ready.json'))
     if ($ParentModel) { $options += @('--parent-model', $ParentModel) }
     if ($DryRun) { $options += '--dry-run' }
-    if (!$DryRun -and !$Theme -and !$NoTheme -and [Environment]::UserInteractive -and $Host.UI.RawUI) {
-        $answer = Read-Host 'Install the bundled Working Clear T3 theme? [y/N]'
-        $Theme = $answer -match '^(?:y|yes)$'
+    if (!$DryRun -and !$Theme -and !$NoTheme) {
+        try {
+            if ([Environment]::UserInteractive -and ![Console]::IsInputRedirected -and $Host.UI.RawUI) {
+                $answer = Read-Host 'Install the bundled Working Clear T3 theme? [y/N]'
+                $Theme = $answer -match '^(?:y|yes)$'
+            }
+        } catch {
+            # PowerShell -NonInteractive can expose RawUI but reject Read-Host.
+            $Theme = $false
+        }
     }
     if ($Theme) { $options += '--theme' }
     elseif ($NoTheme) { $options += '--no-theme' }

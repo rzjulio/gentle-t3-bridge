@@ -603,6 +603,68 @@ finally:
     "Open T3 Code and configure Antigravity first; T3 settings were not found.\n"]);
 });
 
+for (const mode of ["redirected", "background", "foreground"]) {
+  test(`the shell installer handles the theme prompt with ${mode} terminal input`, t => {
+    const f = fixture(t);
+    const before = readFileSync(f.settings, "utf8");
+    const home = dirname(f.root);
+    const missing = join(home, "missing-t3");
+    const bin = join(home, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "gentle-shell"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+    writeFileSync(join(bin, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 99 ;; esac\n', { mode: 0o700 });
+    const prompt = "Install the bundled Working Clear T3 theme? [y/N] ";
+    const driver = String.raw`
+import errno, json, os, pty, select, signal, subprocess, sys, time
+mode, prompt = sys.argv[1:3]
+pid, fd = pty.fork()
+if pid == 0:
+    options = {"preexec_fn": os.setpgrp} if mode == "background" else {}
+    try:
+        result = subprocess.run(sys.argv[3:], **options, timeout=2, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL if mode == "redirected" else None)
+        print(json.dumps([result.returncode, result.stderr.decode()]), flush=True)
+    except subprocess.TimeoutExpired:
+        print("installer timed out", flush=True)
+    finally:
+        os._exit(0)
+output = b""
+answered = False
+deadline = time.monotonic() + 6
+try:
+    while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO: raise
+            chunk = b""
+        if not chunk: break
+        output += chunk
+        if mode != "background" and not answered and prompt.encode() in output:
+            os.write(fd, b"n\n")
+            answered = True
+    else:
+        os.killpg(pid, signal.SIGKILL)
+        raise RuntimeError("PTY timed out")
+finally:
+    os.close(fd)
+    os.waitpid(pid, 0)
+sys.stdout.buffer.write(output)
+`;
+    const result = spawnSync("python3", ["-c", driver, mode, prompt, "/bin/sh", join(bundle, "distribution/install.sh"),
+      "--root", f.root, "--t3-home", missing], {
+      cwd: home, env: { HOME: home, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", timeout: 10_000,
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    assert.equal(result.stderr, "");
+    assert.equal(readFileSync(f.settings, "utf8"), before);
+    assert.equal(existsSync(missing), false);
+    assert.equal(existsSync(f.root), false);
+    assert.equal(result.stdout, (mode === "foreground" ? `${prompt}n\r\n` : "") +
+      '[1, "Open T3 Code and configure Antigravity first; T3 settings were not found.\\n"]\r\n');
+  });
+}
+
 test("an alternate parent survives a bare reinstall and explicit drift is refused", t => {
   const f = fixture(t);
   const alternate = "openai-codex/alternate";

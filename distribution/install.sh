@@ -30,7 +30,10 @@ while [ "$#" -gt 0 ]; do
     *) usage >&2; exit 2 ;;
   esac
 done
-if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 1 ] && {
+# A background job can have terminal descriptors but be stopped by a read.
+if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 0 ] && [ -t 1 ] &&
+  groups=$(/bin/ps -o pgid= -o tpgid= -p "$$" 2>/dev/null) &&
+  printf '%s\n' "$groups" | /usr/bin/awk 'NR == 1 && NF == 2 && $1 > 0 && $1 == $2 { fg = 1 } END { exit !(NR == 1 && fg) }' && {
   printf '%s' 'Install the bundled Working Clear T3 theme? [y/N] ' >&3
   answer=
   IFS= read -r answer <&3 || true
