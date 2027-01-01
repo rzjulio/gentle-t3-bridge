@@ -8,8 +8,8 @@ S2. “y luego audites el proyecto”
 
 ## Tasks
 T1 S1 | parent + independent verification | done | Installer through 0c139ec, session profiles through 83c5c2d. Risk: items 5, 3 and 2.
-T2 S1 | parent | in progress | Fast-forward local main and verify coverage.
-T3 S2 | read-only exploration + parent | pending | Audit integrated source and report evidence in chat.
+T2 S1 | parent | done | 1507178 fast-forwarded to local main; clean and all branches included.
+T3 S2 | read-only exploration + parent | done | Audited 1507178 against T3 317b7f897c; report in chat.
 
 ## Log
 L1. Quiero que integres todo a main y luego audites el proyecto
@@ -31,3 +31,6 @@ L16. 6b01546: 2 RED → 42 Pi tests GREEN, independent 2/2 and 2/2 probes, packa
 L17. 4909276: 5 RED → 47 Pi tests GREEN, archive checksum and packaged sources passed. Session slice 1,345 lines (1,706 total), high/high_risk. review-6066120e89509c74: manual routes take precedence over inferred settings, cycle detection replaces the depth cutoff, local fork checkpoints and interrupted legacy initialization covered. Validator rejected nested recovery; lineage ended.
 L18. 6c90fc9: nested interrupted and previously completed legacy checkpoints by owner. 2 RED → 49 Pi tests GREEN; macOS archive and checksum passed. High/high_risk. Session slice 1,439 lines (1,800 total). Independent recheck 2/2 and 2/2 probes passed.
 L19. 83c5c2d unifies legacy initialization for truncated and later archived sources, 3 RED → 53 Pi tests GREEN, macOS build, checksum and source comparison passed. Session slice 1,503 lines (1,864 total), high/high_risk. Independent 3/3 tests and 3/3 probes passed. review-25a07bf131cd3760 approved and acknowledged. No Windows or live execution.
+L20. Records 1507178 passive/not due. Local main 04d5446 → 1507178 via `git merge --ff-only integration/local-main-audit`; `git branch --no-merged main` empty, clean status, diff check passed. No push.
+L21. Final offline checks on local main: 7 Rust + 35 distribution + 53 Pi tests passed, 0 skipped, quick installer passed (64 s total). Windows JS and smoke shell syntax only; no Windows runtime, live account, T3 archive smoke, remote release or live approval/cancellation checks. Engram mirror unavailable.
+L22. Static audit: distinguish inherited/cleared options and catalog vs effective parent settings; verify launcher on reinstall, recover late uninstall interruption, exercise final installer and Pi in release CI, handle CRLF consistently and clarify the theme prompt for piped installs. No audit fixes applied.
