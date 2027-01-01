@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import {
   accessSync, chmodSync, copyFileSync, constants, existsSync, lstatSync, mkdirSync,
-  mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  linkSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -266,8 +266,59 @@ function modelCommand(root, shortcutInstalled) {
   return fallback + '\nTo enable gentle-t3 in this terminal, run: export PATH="$PATH:$HOME/.local/bin"';
 }
 
+function themePlan(t3, bundle) {
+  const source = regular(join(bundle, "themes", "working-clear.json"));
+  const bytes = readFileSync(source, "utf8");
+  const theme = json(bytes, "bundled T3 theme");
+  if (!isObject(theme) || theme.name !== "Working Clear" || typeof theme.appearance !== "string"
+    || !isObject(theme.colors) || (theme.css !== undefined && typeof theme.css !== "string")) {
+    fail("The bundled T3 theme is invalid.");
+  }
+  const directory = join(t3, "userdata", "themes");
+  const destination = join(directory, "working-clear.json");
+  if (existsSync(directory) && !lstatSync(directory).isDirectory()) {
+    fail("The T3 themes path is not a directory; the theme was not installed.");
+  }
+  if (existsSync(destination) && readFileSync(regular(destination), "utf8") !== bytes) {
+    fail("T3 theme working-clear.json already exists with different content; it was not overwritten.");
+  }
+  return { bytes, directory, destination };
+}
+
+function publishTheme(t3, plan) {
+  return withT3Ownership(t3, () => {
+    if (existsSync(plan.directory) && !lstatSync(plan.directory).isDirectory()) {
+      fail("The T3 themes path is not a directory; the theme was not installed.");
+    }
+    mkdirSync(plan.directory, { recursive: true, mode: 0o700 });
+    if (existsSync(plan.destination)) {
+      return readFileSync(regular(plan.destination), "utf8") === plan.bytes ? false
+        : fail("T3 theme changed during installation; it was not overwritten.");
+    }
+    const temporary = join(plan.directory, ".working-clear." + randomUUID() + ".tmp");
+    let created = false;
+    try {
+      writeFileSync(temporary, plan.bytes, { mode: 0o600, flag: "wx" });
+      created = true;
+      try { linkSync(temporary, plan.destination); }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (readFileSync(regular(plan.destination), "utf8") !== plan.bytes) {
+          fail("T3 theme changed during installation; it was not overwritten.");
+        }
+        return false;
+      }
+      return true;
+    } finally {
+      if (created) rmSync(temporary);
+    }
+  });
+}
+
 function install(root, t3, args) {
-  const flags = readOptions(args, ["--bundle", "--binary", "--discovery", "--parent-model"], ["--dry-run"]);
+  const flags = readOptions(args, ["--bundle", "--binary", "--discovery", "--parent-model"],
+    ["--dry-run", "--theme", "--no-theme"]);
+  if (flags["--theme"] && flags["--no-theme"]) fail("Choose either --theme or --no-theme, not both.");
   for (const k of ["--bundle", "--binary", "--discovery"]) if (!flags[k]) fail("Missing option: " + k);
   const bundle = resolve(flags["--bundle"]);
   const runtime = json(readFileSync(regular(resolve(flags["--discovery"])), "utf8"), "Gentle discovery");
@@ -297,6 +348,13 @@ function install(root, t3, args) {
   }
   const managed = existsSync(root) ? receipt(root) : undefined;
   if (managed && managed.settings !== settings) fail("This install directory is bound to a different T3 home.");
+  const bundledTheme = flags["--theme"] ? themePlan(t3, bundle) : undefined;
+  const installTheme = () => {
+    if (!bundledTheme || flags["--dry-run"]) return;
+    const created = publishTheme(t3, bundledTheme);
+    console.log(created ? "Published T3 theme: Working Clear. Select it in Settings > Appearance."
+      : "T3 theme Working Clear is already installed.");
+  };
   if (existing && managed) {
     if (existing.enabled === false) fail("The managed Gentle Shell provider is disabled in T3. No settings changed.");
     const requested = flags["--parent-model"];
@@ -310,6 +368,7 @@ function install(root, t3, args) {
       }
     }
     const shortcut = !flags["--dry-run"] && installModelShortcut(root);
+    installTheme();
     console.log("Gentle Shell is already registered. Configure routes with " + modelCommand(root, shortcut));
     return;
   }
@@ -355,6 +414,7 @@ function install(root, t3, args) {
     if (!active?.[1]) fail("No valid active route in the interrupted installation.");
     resolveRoute(root, routes, profile, active[1]);
     register();
+    installTheme();
     console.log("Recovered installation and registered Gentle Shell in T3.");
     if (!windows && root === defaultRoot) {
       const shortcut = installModelShortcut(root);
@@ -407,6 +467,7 @@ function install(root, t3, args) {
     if (existsSync(stage)) rmSync(stage, { recursive: true });
   }
   console.log("Installed and registered Gentle Shell in T3.");
+  installTheme();
   const shortcut = installModelShortcut(root);
   console.log("Configure models: " + modelCommand(root, shortcut));
 }
@@ -590,9 +651,10 @@ function models(root, [command, ...args]) {
 const modelsUsage = "Usage: gentle-t3 models tui | list | use PROFILE | check ROLE | set PROFILE ROLE INSTANCE DRIVER MODEL [OPTION...] | remove PROFILE ROLE";
 const usage = modelsUsage + "\n       gentle-t3 uninstall [--yes]  Remove the managed bridge and its saved profiles.";
 
-function menu(title, items) {
+function menu(title, items, selectedValue) {
   const { stdin, stdout } = process;
-  let index = 0;
+  const selected = items.findIndex(item => item.value === selectedValue);
+  let index = selected < 0 ? 0 : selected;
   const paint = () => {
     stdout.write("\x1b[2J\x1b[H" + title + "\n↑/↓ Move  Enter Select  Esc Back\n\n");
     items.forEach((item, i) => stdout.write((i === index ? "> " : "  ") +
@@ -636,6 +698,7 @@ async function modelTui(root) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) fail("The model TUI needs an interactive terminal.");
   receipt(root);
   const item = (label, value) => ({ label, value });
+  const emphasize = text => "\x1b[1;32m" + text + "\x1b[0m";
   let notice = "";
   process.stdout.write("\x1b[?1049h");
   try {
@@ -644,7 +707,9 @@ async function modelTui(root) {
       const rows = readFileSync(regular(join(root, "routes.tsv")), "utf8").trimEnd().split("\n").slice(1)
         .map(line => line.split("\t"));
       const profiles = [...new Set(rows.map(row => row[0]))];
-      const action = await menu("Gentle T3 · Models · Active: " + active + "\n" + notice, [
+      const status = emphasize("ACTIVE PROFILE: [" + active + "]");
+      const message = notice ? "\n\n" + (notice.startsWith("[ACTIVATED]") ? emphasize(notice) : notice) : "";
+      const action = await menu("Gentle T3 · Models\n" + status + message, [
         item("Edit a profile", "edit"), item("Activate a profile", "use"),
         item("Create a profile", "create"), item("Exit", "exit"),
       ]);
@@ -655,13 +720,15 @@ async function modelTui(root) {
         if (!profile) continue;
         if (profiles.includes(profile)) { notice = "That profile already exists."; continue; }
       } else {
-        profile = await menu("Choose a profile", profiles.map(p => item(p, p)).concat(item("Back", null)));
+        profile = await menu("Choose a profile\nActive: [" + active + "]",
+          profiles.map(p => item(p + (p === active ? "  [ACTIVE]" : ""), p)).concat(item("Back", null)),
+          active);
         if (profile === null) continue;
       }
       try {
         if (action === "use") {
           models(root, ["use", profile]);
-          notice = "Profile activated. Start a new Pi session.";
+          notice = "[ACTIVATED] Profile: " + profile + ". Start a new Pi session.";
           continue;
         }
         const routes = rows.filter(row => row[0] === profile);

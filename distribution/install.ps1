@@ -1,16 +1,19 @@
 param(
     [switch] $DryRun,
     [switch] $Help,
+    [switch] $Theme,
+    [switch] $NoTheme,
     [string] $Root = (Join-Path $env:LOCALAPPDATA 'gentle-t3'),
     [string] $T3Home = $(if ($env:T3CODE_HOME) { $env:T3CODE_HOME } else { Join-Path $HOME '.t3' }),
     [string] $ParentModel
 )
 $ErrorActionPreference = 'Stop'
 if ($Help) {
-    Write-Output 'Usage: install.ps1 [-DryRun] [-Root DIRECTORY] [-T3Home DIRECTORY] [-ParentModel openai-codex/MODEL]'
+    Write-Output 'Usage: install.ps1 [-DryRun] [-Theme|-NoTheme] [-Root DIRECTORY] [-T3Home DIRECTORY] [-ParentModel openai-codex/MODEL]'
     exit 0
 }
 if ($args.Count -ne 0) { throw 'Unknown installer argument. Run install.ps1 -Help.' }
+if ($Theme -and $NoTheme) { throw 'Choose either -Theme or -NoTheme, not both.' }
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'This bundle supports Windows x64 only.'
 }
@@ -68,6 +71,12 @@ try {
         '--binary', $binary, '--discovery', (Join-Path $scratch 'ready.json'))
     if ($ParentModel) { $options += @('--parent-model', $ParentModel) }
     if ($DryRun) { $options += '--dry-run' }
+    if (!$DryRun -and !$Theme -and !$NoTheme -and [Environment]::UserInteractive -and $Host.UI.RawUI) {
+        $answer = Read-Host 'Install the bundled Working Clear T3 theme? [y/N]'
+        $Theme = $answer -match '^(?:y|yes)$'
+    }
+    if ($Theme) { $options += '--theme' }
+    elseif ($NoTheme) { $options += '--no-theme' }
     & $node $manager @options
     exit $LASTEXITCODE
 } finally {

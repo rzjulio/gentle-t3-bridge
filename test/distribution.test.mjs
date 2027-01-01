@@ -57,11 +57,32 @@ test("installer registers only its new T3 provider and is idempotent", t => {
   assert.match(own.config.binaryPath, /launch-pi$/);
   assert.match(own.config.launchArgs, /--extension/);
   assert.deepEqual(own.config.customModels, ["openai-codex/gpt-6.2-sol"]);
+  assert.equal(existsSync(join(f.t3, "userdata/themes/working-clear.json")), false);
   const settingsBefore = readFileSync(f.settings, "utf8");
   const again = install(f);
   assert.equal(again.status, 0, again.stderr);
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
   assert.notEqual(install(f, "--parent-model", "openai-codex/alternate").status, 0);
+  assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
+});
+
+test("installer optionally publishes the bundled theme without overwriting a different theme", t => {
+  const f = fixture(t);
+  const source = readFileSync(new URL("../themes/working-clear.json", import.meta.url), "utf8");
+  const installed = install(f, "--theme");
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(installed.stdout, /Published T3 theme: Working Clear/);
+  const destination = join(f.t3, "userdata/themes/working-clear.json");
+  assert.equal(readFileSync(destination, "utf8"), source);
+  const again = install(f, "--theme");
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already installed/);
+  writeFileSync(destination, '{"name":"Other"}\n');
+  const settingsBefore = readFileSync(f.settings, "utf8");
+  const collision = install(f, "--theme");
+  assert.notEqual(collision.status, 0);
+  assert.match(collision.stderr, /already exists with different content/);
+  assert.equal(readFileSync(destination, "utf8"), '{"name":"Other"}\n');
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
 });
 
@@ -718,7 +739,7 @@ def wait_for(text):
         data += os.read(fd, 65536)
 try:
     for text, key in [
-        ("Edit a profile", b"\r"), ("Choose a profile", b"\x1b[B\r"),
+        ("Edit a profile", b"\r"), ("Choose a profile", b"\r"),
         ("Routes in moderado", b"\r"), ("Model for gentle-ai-explore", b"\x1b[B\r"),
         ("Typed options", b"\n"), ("Route saved. Start a new Pi session.", b"\x1b[A\r"),
     ]:
@@ -745,4 +766,49 @@ finally:
     { encoding: "utf8", timeout: 35000 });
   assert.equal(editor.status, 0, editor.stderr);
   assert.equal(invoke(f, "models", "check", "gentle-ai-explore").stdout, "antigravity\tgemini-4-neon\tantigravity\n");
+});
+
+test("the terminal menu highlights and confirms the active profile", t => {
+  const f = fixture(t);
+  assert.equal(install(f).status, 0);
+  const driver = String.raw`
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+data = b""
+def wait_for(text):
+    global data
+    until = time.monotonic() + 5
+    while text.encode() not in data:
+        remaining = until - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError(repr(data))
+        data += os.read(fd, 65536)
+try:
+    wait_for("ACTIVE PROFILE: [moderado]")
+    os.write(fd, b"\x1b[B\r")
+    wait_for("moderado  [ACTIVE]")
+    os.write(fd, b"\x1b[B\r")
+    wait_for("[ACTIVATED] Profile: ultra")
+    wait_for("ACTIVE PROFILE: [ultra]")
+    os.write(fd, b"\x1b[B\x1b[B\x1b[B\r")
+    until = time.monotonic() + 4
+    while time.monotonic() < until:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            sys.exit(os.waitstatus_to_exitcode(status))
+        if select.select([fd], [], [], .05)[0]:
+            try:
+                data += os.read(fd, 65536)
+            except OSError:
+                time.sleep(.05)
+    raise RuntimeError("TUI did not exit after selecting Exit: " + repr(data))
+finally:
+    os.close(fd)
+`;
+  const editor = spawnSync("python3", ["-c", driver, join(f.root, "bin/gentle-t3"), "models", "tui"],
+    { encoding: "utf8", timeout: 25000 });
+  assert.equal(editor.status, 0, editor.stderr);
+  assert.equal(readFileSync(join(f.root, "profile"), "utf8"), "ultra\n");
 });

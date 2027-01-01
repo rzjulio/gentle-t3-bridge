@@ -90,6 +90,9 @@ The offline suite for this installation initially exposed a test-only macOS file
 
 ### Review follow-ups
 
+- A new PTY regression test failed while the TUI displayed only `Active: moderado`. The menu now shows `ACTIVE PROFILE: [name]`, opens profile selection on the active profile with an `[ACTIVE]` marker, and confirms activation with `[ACTIVATED] Profile: name`. `GENTLE_T3_BRIDGE_BIN="$PWD/target/debug/gentle-t3-bridge" node --test test/distribution.test.mjs` passed all 29 tests.
+- A focused distribution test verifies `--theme` atomically publishes the bundled `Working Clear` JSON, skips a default install, is idempotent, and refuses to overwrite different content. `sh test/quick-install.sh` verifies forwarding `--theme` through the generated quick installer.
+
 - A focused installer test reproduced a shadowed `gentle-t3` when an earlier `PATH` entry contained a symlink followed by `..`. It now passes: the installer prints only its full command, without suggesting a `PATH` reorder, and the shell still finds the original command first.
 - The offline Pi/T3 fixture reads the installed `moderado` routes without overriding them. It records one `gentle-ai-worker` launch on `gentle-shell` for `openai-codex/gpt-6.2-sol` with exactly `thinking: "medium"`. Without the fixture catalog entry, the focused test failed because the route was ineligible; with the catalog entry, it passed.
 

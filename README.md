@@ -8,6 +8,8 @@ Use Gentle Shell as a **T3 Code** provider, keep Codex as the parent agent, and 
 
 Paste one command. The [published installer](https://github.com/rzjulio/gentle-t3-bridge/releases/latest) does the rest. No GitHub login, GitHub CLI, or manual download is needed.
 
+When run from a terminal, the installer asks whether to publish the bundled **Working Clear** T3 theme. It copies `working-clear.json` into the current T3 home's `userdata/themes/` directory but does not activate it or overwrite a different theme. Choose it later in **Settings → Appearance**. For unattended installs, pass `--theme` or `--no-theme` on macOS, or `-Theme` or `-NoTheme` in PowerShell.
+
 ### macOS (Apple Silicon)
 
 ```sh
@@ -91,7 +93,7 @@ The CLI maintains `routes.tsv` and a separate active-profile file in the bridge 
 
 The [workflow](.github/workflows/installer.yml) builds and tests macOS Apple Silicon and Windows x64 packages. Branch and pull-request builds upload temporary Actions artifacts only. For a pushed `v<version>` tag that matches `Cargo.toml`, the **release** job waits for both builds, downloads their artifacts, and creates one GitHub Release containing the two quick installers, two platform archives, and two SHA-256 files. It does not rebuild or install anything on a user's computer.
 
-Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Rust is only needed on the **build machine**.
+Maintainers can build locally with `sh distribution/build.sh` on macOS or `./distribution/build.ps1` on Windows. Both archives include `themes/working-clear.json`. Rust is only needed on the **build machine**.
 
 ## Uninstall
 

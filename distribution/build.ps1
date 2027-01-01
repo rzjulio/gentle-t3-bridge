@@ -18,11 +18,12 @@ try {
     try {
         cargo build --release --locked --offline --target-dir $target --target x86_64-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
-        New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), (Join-Path $stage 'extension/src'), $OutDir | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), (Join-Path $stage 'extension/src'), (Join-Path $stage 'themes'), $OutDir | Out-Null
         Copy-Item -LiteralPath (Join-Path $target 'x86_64-pc-windows-msvc/release/gentle-t3-bridge.exe') -Destination (Join-Path $stage 'bin')
         Copy-Item -LiteralPath 'distribution/install.ps1','distribution/manage.mjs','distribution/probe.ts','README.md' -Destination $stage
         Copy-Item -LiteralPath 'package.json' -Destination (Join-Path $stage 'extension')
         Copy-Item -LiteralPath 'src/index.ts','src/receipts.ts' -Destination (Join-Path $stage 'extension/src')
+        Copy-Item -LiteralPath 'themes/working-clear.json' -Destination (Join-Path $stage 'themes')
         $archive = Join-Path $OutDir "$name.zip"
         Compress-Archive -LiteralPath $stage -DestinationPath $archive -Force
         (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() + "  $name.zip" |

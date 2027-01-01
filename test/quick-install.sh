@@ -19,6 +19,10 @@ rm "$work/$name.tar.gz"
 sh "$work/install.sh" --dry-run
 test "$(cat "$TEST_MARKER")" = --dry-run
 rm "$TEST_MARKER"
+sh "$work/install.sh" --theme --dry-run
+test "$(cat "$TEST_MARKER")" = '--theme
+--dry-run'
+rm "$TEST_MARKER"
 sed "s/^expected=.*/expected='bad-digest'/" "$work/install.sh" > "$work/corrupt.sh"
 if sh "$work/corrupt.sh" >"$work/out" 2>&1; then exit 1; fi
 grep -qi 'checksum mismatch' "$work/out"

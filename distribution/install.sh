@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 usage() {
-  echo "Usage: ./install.sh [--dry-run] [--root DIRECTORY] [--t3-home DIRECTORY] [--parent-model openai-codex/MODEL]"
+  echo "Usage: ./install.sh [--dry-run] [--theme|--no-theme] [--root DIRECTORY] [--t3-home DIRECTORY] [--parent-model openai-codex/MODEL]"
 }
 root="$HOME/.local/share/gentle-t3"
 t3_home="${T3CODE_HOME:-$HOME/.t3}"
 parent=
 dry=
+theme=
 seen=" "
 while [ "$#" -gt 0 ]; do
   case "$seen" in *" $1 "*) echo "Duplicate option: $1." >&2; exit 2 ;; esac
@@ -14,6 +15,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry=--dry-run; shift ;;
+    --theme) theme=--theme; shift ;;
+    --no-theme) theme=--no-theme; shift ;;
     --root|--t3-home|--parent-model)
       if [ "$#" -lt 2 ]; then usage >&2; exit 2; fi
       case "$2" in ""|-*) echo "Missing value for $1." >&2; exit 2 ;; esac
@@ -26,6 +29,12 @@ while [ "$#" -gt 0 ]; do
     *) usage >&2; exit 2 ;;
   esac
 done
+if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 1 ] && [ -r /dev/tty ]; then
+  printf '%s' 'Install the bundled Working Clear T3 theme? [y/N] ' >/dev/tty
+  answer=
+  IFS= read -r answer </dev/tty || true
+  case "$answer" in [yY]|[yY][eE][sS]) theme=--theme ;; *) theme=--no-theme ;; esac
+fi
 # Freeze caller-relative destinations before entering the probe workspace.
 invoked_from=$(pwd -P)
 case "$root" in /*) ;; *) root="$invoked_from/$root" ;; esac
@@ -83,4 +92,5 @@ set -- --root "$root" --t3-home "$t3_home" install --bundle "$bundle" \
   --binary "$bundle/bin/gentle-t3-bridge" --discovery "$scratch/ready.json"
 if [ -n "$parent" ]; then set -- "$@" --parent-model "$parent"; fi
 if [ -n "$dry" ]; then set -- "$@" "$dry"; fi
+if [ -n "$theme" ]; then set -- "$@" "$theme"; fi
 "$node" "$bundle/manage.mjs" "$@"
