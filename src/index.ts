@@ -179,6 +179,13 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     });
   }
 
+  function routeTableStatus(config: SessionConfig, executable: string) {
+    const env = { GENTLE_T3_ROUTES: config.routes,
+      ...(config.profile === undefined ? {} : { GENTLE_T3_PROFILE: config.profile }) };
+    return Buffer.byteLength(config.routes) > 16 * 1024 || Object.values(env).some(value => value.includes("\0"))
+      ? 3 : spawnSync(executable, ["resolve", "bridge-config-check"], { env, timeout: 2000 }).status;
+  }
+
   function sessionConfig(ctx: Pick<ExtensionContext, "sessionManager">, onInvalid?: () => void): SessionConfig | undefined {
     const header = ctx.sessionManager.getHeader();
     if (!header || !executable) return;
@@ -196,16 +203,19 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     const global = readGlobalConfig();
     config ??= global;
     if (!config) return;
-    const env = { GENTLE_T3_ROUTES: config.routes,
-      ...(config.profile === undefined ? {} : { GENTLE_T3_PROFILE: config.profile }) };
-    const status = Buffer.byteLength(config.routes) > 16 * 1024 || Object.values(env).some(value => value.includes("\0"))
-      ? 3 : spawnSync(executable, ["resolve", "bridge-config-check"], { env, timeout: 2000 }).status;
+    let status = routeTableStatus(config, executable);
+    // Repair only an unreadable table, never a valid pinned table or a different active profile.
+    if (status === 3 && saved?.profile !== undefined && global?.profile === saved.profile
+      && configuredProfiles(saved.routes).includes(saved.profile)) {
+      status = routeTableStatus(global, executable);
+      config = global;
+    }
     if (status === 3) onInvalid?.();
     if (status !== 0 && status !== 2) return;
-    if (!saved) {
+    if (config !== saved) {
       try {
         if (lineage.legacySource) saveProfileOverride(header.id, null);
-        saveSessionConfig(header.id, config, lineage.legacySource);
+        saveSessionConfig(header.id, config, lineage.legacySource ?? saved?.forkSource);
       } catch {
         return;
       }
@@ -258,7 +268,6 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       effective: displayProfile(override ?? globalProfile),
       override: override === undefined ? undefined : displayProfile(override),
       available: options, dynamicParent: override === dynamicParentProfile,
-      hasSavedOverride: savedOverride !== undefined,
     };
   }
 
@@ -525,7 +534,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       target ??= inheritedTarget(payload(catalog?.result));
       if (!target) return failure("The current parent model is unavailable for delegation.");
       const optionsForApproval = target.options ?? payload(catalog?.result)?.inheritedOptions;
-      if ((!operatorConfigs.has(config) || state.hasSavedOverride) && (optionsForApproval === undefined || !await confirm(ctx,
+      if ((!operatorConfigs.has(config) || state.override !== undefined) && (optionsForApproval === undefined || !await confirm(ctx,
         "Approve saved Gentle T3 destination?", JSON.stringify({ role, ...target, options: optionsForApproval }), signal)))
         return failure("Bridge destination was not approved.");
       if (signal?.aborted || header !== ctx.sessionManager.getHeader()) return failure("Bridge request was interrupted.");

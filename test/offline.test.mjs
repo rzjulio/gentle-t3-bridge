@@ -24,7 +24,7 @@ const call = (name, args = {}) => ({ name, args });
 const resultText = event => event?.result?.content?.map(item => item.text).join("\n");
 const ended = (events, name) => events.find(event => event.type === "tool_execution_end" && event.toolName === name);
 
-async function session(t, extensions, env = {}) {
+async function session(t, extensions, env = {}, confirmByDefault = true) {
   const root = mkdtempSync(join(tmpdir(), "gt3-"));
   const home = join(root, "home"), agent = join(root, "agent"), cwd = join(root, "workspace");
   for (const path of [home, join(agent, "extensions"), cwd, join(root, "tmp")]) mkdirSync(path, { recursive: true });
@@ -71,7 +71,7 @@ async function session(t, extensions, env = {}) {
     const event = JSON.parse(line);
     events.push(event);
     if (event.type === "extension_ui_request" && event.method === "confirm") {
-      child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: event.id, confirmed: answers.shift() ?? true }) + "\n");
+      child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: event.id, confirmed: answers.shift() ?? confirmByDefault }) + "\n");
     }
     changed?.();
   });
@@ -570,6 +570,45 @@ test("an invalid managed global profile fails closed", async t => {
   assert.equal(ended(await reopened.turn(request), bridgeTool)?.isError, false);
 });
 
+test("a malformed persisted table can recover from repaired managed routes on reopen", async t => {
+  const root = mkdtempSync(join(tmpdir(), "gt3-persisted-repair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model";
+  writeFileSync(join(root, "profile"), "moderado\n");
+  writeFileSync(join(root, "routes.tsv"), routes);
+  const env = { ...routeEnv(), GENTLE_T3_MANAGED_ROOT: root };
+  const source = await session(t, [bridge, hostFixture], env);
+  await source.turn(call("gentle_t3_profile", { action: "status" }));
+  const { sessionFile } = await source.send("get_state");
+  const snapshot = readFileSync(sessionFile, "utf8");
+  const damaged = routes + "\nother\ttruncated";
+  const writeSnapshot = (path, fields) => writeFileSync(path, snapshot.trimEnd().split("\n").map(line => {
+    const entry = JSON.parse(line);
+    if (entry.customType === "gentle-t3-session-config/v1") Object.assign(entry.data, { routes: damaged, ...fields });
+    return JSON.stringify(entry);
+  }).join("\n") + "\n");
+  writeSnapshot(sessionFile, {});
+  const rpc = await session(t, [bridge, hostFixture], env, false);
+  const request = call(bridgeTool, { role: "explore", task: "fixture-persisted-repair" });
+  for (const [name, fields] of [["profile-mismatch", { profile: "other" }], ["invalid-identity", { sessionId: null }]]) {
+    const path = join(dirname(sessionFile), name + ".jsonl");
+    writeSnapshot(path, fields);
+    await rpc.send("switch_session", { sessionPath: path });
+    assert.equal(ended(await rpc.turn(request), bridgeTool)?.isError, true);
+    assert.deepEqual(rpc.launches(), []);
+  }
+  writeFileSync(join(root, "routes.tsv"), damaged);
+  await rpc.send("switch_session", { sessionPath: sessionFile });
+  assert.equal(resultText(ended(await rpc.turn(request), bridgeTool)), "Invalid or duplicate bridge route.");
+  assert.deepEqual(rpc.launches(), []);
+  writeFileSync(join(root, "routes.tsv"), routes);
+  const reopened = await session(t, [bridge, hostFixture], env, false);
+  await reopened.send("switch_session", { sessionPath: sessionFile });
+  assert.equal(ended(await reopened.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
+  const { entries } = await reopened.send("get_entries");
+  assert.equal(entries.filter(entry => entry.customType === "gentle-t3-session-config/v1").at(-1)?.data.routes, routes);
+});
+
 test("the parent profile validates the whole route file before delegation", async t => {
   const rpc = await session(t, [bridge, hostFixture], {
     ...routeEnv(),
@@ -663,6 +702,20 @@ test("model-facing profile mutations require confirmation but status does not", 
   assert.deepEqual(rpc.launches(), []);
 });
 
+test("clearing an override restores the operator route without destination confirmation", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+  const request = call(bridgeTool, { role: "explore", task: "fixture-cleared-override" });
+  rpc.answers.push(true);
+  assert.equal(ended(await rpc.turn(call("gentle_t3_profile", { action: "set", profile: "parent" })),
+    "gentle_t3_profile")?.isError, false);
+  assert.equal(resultText(ended(await rpc.turn(request), bridgeTool)), "Bridge destination was not approved.");
+  assert.equal(rpc.launches().some(entry => entry.launch === "t3"), false);
+  rpc.answers.push(true);
+  assert.equal(ended(await rpc.turn(call("gentle_t3_profile", { action: "clear" })), "gentle_t3_profile")?.isError, false);
+  assert.equal(ended(await rpc.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
+  assert.equal(rpc.confirmations().length, 3);
+});
+
 test("a matching imported session ID cannot authorize its saved destination", async t => {
   const source = await session(t, [bridge, hostFixture], routeEnv());
   await source.turn(call("gentle_t3_profile", { action: "status" }));
@@ -689,9 +742,10 @@ test("a pre-upgrade fork initializes without its archived source and reopens", a
   renameSync(sessionFile, sessionFile + ".archived");
   const request = call(bridgeTool, { role: "explore", task: "fixture-legacy-fork" });
   for (let i = 0; i < 2; i++) {
-    const rpc = await session(t, [bridge, hostFixture], routeEnv());
+    const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
     await rpc.send("switch_session", { sessionPath: forkFile });
     assert.equal(ended(await rpc.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
+    assert.deepEqual(rpc.confirmations(), []);
   }
 });
 

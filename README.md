@@ -72,6 +72,10 @@ The command changes only the current Pi/T3 chat and is visible in the status are
 
 An existing configured profile such as `moderado` can also be selected for the current chat. If an installation has a saved route profile literally named `parent`, the interactive picker labels it `parent (configured route)`; from the command or tool, select `@saved-parent`. Plain `parent` always means the current parent model. The override is stored with the Pi session and survives resuming or branching that same chat. A new chat reloads and uses the global profile selected by `gentle-t3 models use`; `clear` returns the current chat to that global profile. This is a deliberate selection, not an automatic fallback after a model failure.
 
+Model-facing `gentle_t3_profile` set and clear requests require Pi confirmation; status and the human slash command do not. Before delegation, Pi asks you to approve the exact role, provider, model, and options if the chat has an override or its saved routes or active profile differ from operator configuration. Without approval, the task is not sent.
+
+When reopening a chat with a malformed saved route table, the bridge can replace it with a valid operator table only when both name the same active profile. Valid saved tables remain pinned; a mismatched or still-invalid table does not fall back to another profile.
+
 ## Manage models
 
 On macOS, open the terminal editor with:
