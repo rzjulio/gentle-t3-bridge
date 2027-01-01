@@ -375,6 +375,10 @@ test("a forked session retains the copied profile override", async t => {
   })), bridgeTool);
   assert.equal(outcome?.isError, false, JSON.stringify(outcome));
   assert.equal(outcome.result.details?.gentleT3?.requestedModel, "parent-model");
+  const { sessionId } = await rpc.send("get_state");
+  const checkpoints = (await rpc.send("get_entries")).entries.filter(entry =>
+    entry.customType === "gentle-t3-session-config/v1" && entry.data?.sessionId === sessionId);
+  assert.equal(checkpoints.length, 1);
 });
 
 test("17 successive legacy forks can still dispatch", async t => {
@@ -386,6 +390,7 @@ test("17 successive legacy forks can still dispatch", async t => {
   }
   await source.turn();
   const { sessionFile } = await source.send("get_state");
+  const [header, ...records] = readFileSync(sessionFile, "utf8").split("\n");
   const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
   await rpc.send("switch_session", { sessionPath: sessionFile });
   const task = "fixture-deep-fork";
@@ -396,7 +401,6 @@ test("17 successive legacy forks can still dispatch", async t => {
     launch: "t3", task, provider: "probe-instance", model: "probe-model",
   }]);
   const cycle = join(dirname(sessionFile), "cycle.jsonl");
-  const [header, ...records] = readFileSync(sessionFile, "utf8").split("\n");
   writeFileSync(cycle, [JSON.stringify({ ...JSON.parse(header), parentSession: cycle }), ...records].join("\n"));
   await rpc.send("switch_session", { sessionPath: cycle });
   const rejected = ended(await rpc.turn(request), bridgeTool);
@@ -863,6 +867,64 @@ test("a pre-upgrade fork initializes without its archived source and reopens", a
     assert.equal(ended(await rpc.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
     assert.deepEqual(rpc.confirmations(), []);
   }
+});
+
+for (const scenario of ["truncated source", "present source", "present source with interrupted clear"]) {
+  test(`a pre-upgrade fork opens with ${scenario} and reopens after archive`, async t => {
+    const legacy = await session(t, []);
+    await legacy.turn();
+    const { sessionFile: parent } = await legacy.send("get_state");
+    const { entries } = await legacy.send("get_entries");
+    await legacy.send("fork", { entryId: entries.find(entry => entry.message?.role === "user").id });
+    await legacy.turn();
+    const { sessionFile, sessionId } = await legacy.send("get_state");
+    if (scenario === "truncated source") writeFileSync(parent, '{"type":"session",');
+    if (scenario.endsWith("interrupted clear")) {
+      const snapshot = readFileSync(sessionFile, "utf8");
+      const parentId = JSON.parse(snapshot.trimEnd().split("\n").at(-1)).id;
+      writeFileSync(sessionFile, snapshot + JSON.stringify({ type: "custom", id: "cleared1", parentId,
+        timestamp: new Date().toISOString(), customType: "gentle-t3-profile/v1", data: { sessionId, profile: null } }) + "\n");
+    }
+    for (const phase of ["initial", "reopened"]) {
+      if (phase === "reopened") renameSync(parent, parent + ".archived");
+      const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+      await rpc.send("switch_session", { sessionPath: sessionFile });
+      const task = `fixture-legacy-${phase}`;
+      const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+      assert.equal(outcome?.isError, false, `${phase}: ${resultText(outcome)}`);
+      assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+        launch: "t3", task, provider: "probe-instance", model: "probe-model",
+      }]);
+      assert.deepEqual(rpc.confirmations(), []);
+      if (phase === "reopened") {
+        const own = (await rpc.send("get_entries")).entries.filter(entry => entry.data?.sessionId === sessionId);
+        assert.deepEqual(own.filter(entry => entry.customType === "gentle-t3-profile/v1").map(entry => entry.data.profile), [null]);
+        assert.deepEqual(own.filter(entry => entry.customType === "gentle-t3-session-config/v1").map(entry => entry.data.forkSource), [parent]);
+      }
+    }
+  });
+}
+
+test("a live fork from before the source's routing state writes one local checkpoint", async t => {
+  const legacy = await session(t, []);
+  await legacy.turn();
+  await legacy.turn();
+  const { sessionFile: parent } = await legacy.send("get_state");
+  const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+  await rpc.send("switch_session", { sessionPath: parent });
+  const { entries } = await rpc.send("get_entries");
+  await rpc.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+  const { sessionId } = await rpc.send("get_state");
+  const task = "fixture-live-legacy-fork";
+  const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+  assert.equal(outcome?.isError, false, resultText(outcome));
+  assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+    launch: "t3", task, provider: "probe-instance", model: "probe-model",
+  }]);
+  assert.deepEqual(rpc.confirmations(), []);
+  const own = (await rpc.send("get_entries")).entries.filter(entry => entry.data?.sessionId === sessionId);
+  assert.deepEqual(own.filter(entry => entry.customType === "gentle-t3-profile/v1").map(entry => entry.data.profile), [null]);
+  assert.deepEqual(own.filter(entry => entry.customType === "gentle-t3-session-config/v1").map(entry => entry.data.forkSource), [parent]);
 });
 
 test("archived legacy initialization retries only its own interrupted clear", async t => {

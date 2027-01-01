@@ -144,6 +144,12 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     const paths = new Set([ctx.sessionManager.getSessionFile()]);
     const entries = ctx.sessionManager.getEntries();
     let parent = header.parentSession;
+    const markers = entries.filter(entry => entry.type === "custom"
+      && [configEntry, profileEntry].includes(entry.customType));
+    const marker = object(object(markers[0])?.data);
+    const legacy = parent !== undefined && (!markers.length || (markers.length === 1 && markers[0]?.type === "custom"
+      && markers[0].customType === profileEntry && marker?.sessionId === header.id && marker.profile === null))
+      ? Object.assign(new Set(current), { legacySource: parent }) : undefined;
     while (parent !== undefined) {
       if (typeof parent !== "string" || !isAbsolute(parent) || paths.has(parent)) return;
       paths.add(parent);
@@ -157,13 +163,8 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
           && readProfileOverride(entries, own) !== undefined) return ids;
         ancestor = object(JSON.parse(readFileSync(parent, "utf8").split("\n", 1)[0]));
       } catch (error) {
-        if (object(error)?.code !== "ENOENT") return;
-        const markers = entries.filter(entry => entry.type === "custom"
-          && [configEntry, profileEntry].includes(entry.customType));
-        const marker = object(object(markers[0])?.data);
-        if (!markers.length || (markers.length === 1 && markers[0]?.type === "custom"
-          && markers[0].customType === profileEntry && marker?.sessionId === header.id && marker.profile === null))
-          return Object.assign(current, { legacySource: header.parentSession });
+        const code = object(error)?.code;
+        if (error instanceof SyntaxError || code === "ENOENT" || code === "EACCES" || code === "EPERM") return legacy;
         return;
       }
       if (ancestor?.type !== "session" || typeof ancestor.id !== "string" || !ancestor.id || ids.has(ancestor.id)
@@ -172,7 +173,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       ids.add(owner);
       parent = ancestor.parentSession;
     }
-    return ids;
+    return legacy ?? ids;
   }
 
   function saveSessionConfig(sessionId: string, config: SessionConfig, forkSource?: string) {
@@ -377,8 +378,9 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", (event, ctx) => {
+    // Legacy forks are checkpointed by sessionConfig when publishing profile status below.
     if (event.reason === "fork" && event.previousSessionFile
-      && ctx.sessionManager.getHeader()?.parentSession === event.previousSessionFile) {
+      && ctx.sessionManager.getHeader()?.parentSession === event.previousSessionFile && !sessionLineage(ctx)?.legacySource) {
       try {
         const config = sessionConfig(ctx);
         const state = config && profileState(ctx, config);
