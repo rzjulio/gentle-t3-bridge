@@ -276,10 +276,11 @@ function themePlan(t3, bundle) {
   }
   const directory = join(t3, "userdata", "themes");
   const destination = join(directory, "working-clear.json");
-  if (existsSync(directory) && !lstatSync(directory).isDirectory()) {
+  const directoryStat = lstatSync(directory, { throwIfNoEntry: false });
+  if (directoryStat && !directoryStat.isDirectory()) {
     fail("The T3 themes path is not a directory; the theme was not installed.");
   }
-  if (existsSync(destination) && readFileSync(regular(destination), "utf8") !== bytes) {
+  if (lstatSync(destination, { throwIfNoEntry: false }) && readFileSync(regular(destination), "utf8") !== bytes) {
     fail("T3 theme working-clear.json already exists with different content; it was not overwritten.");
   }
   return { bytes, directory, destination };
@@ -287,11 +288,12 @@ function themePlan(t3, bundle) {
 
 function publishTheme(t3, plan) {
   return withT3Ownership(t3, () => {
-    if (existsSync(plan.directory) && !lstatSync(plan.directory).isDirectory()) {
+    const directoryStat = lstatSync(plan.directory, { throwIfNoEntry: false });
+    if (directoryStat && !directoryStat.isDirectory()) {
       fail("The T3 themes path is not a directory; the theme was not installed.");
     }
     mkdirSync(plan.directory, { recursive: true, mode: 0o700 });
-    if (existsSync(plan.destination)) {
+    if (lstatSync(plan.destination, { throwIfNoEntry: false })) {
       return readFileSync(regular(plan.destination), "utf8") === plan.bytes ? false
         : fail("T3 theme changed during installation; it was not overwritten.");
     }

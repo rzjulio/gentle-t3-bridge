@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -84,6 +84,32 @@ test("installer optionally publishes the bundled theme without overwriting a dif
   assert.match(collision.stderr, /already exists with different content/);
   assert.equal(readFileSync(destination, "utf8"), '{"name":"Other"}\n');
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
+});
+
+test("installer rejects dangling theme paths before registering the bridge", t => {
+  const fixtures = [fixture(t), fixture(t)];
+  const results = fixtures.map((f, index) => {
+    const directory = join(f.t3, "userdata/themes");
+    const destination = join(directory, "working-clear.json");
+    if (index) mkdirSync(directory);
+    const link = index ? destination : directory;
+    const target = join(f.t3, "missing-theme-target");
+    symlinkSync(target, link);
+    const before = readFileSync(f.settings, "utf8");
+    const { status, stdout, stderr } = install(f, "--theme");
+    return { status, stdout, stderr, unchanged: readFileSync(f.settings, "utf8") === before,
+      rootExists: existsSync(f.root), linkUnchanged: readlinkSync(link) === target, targetExists: existsSync(target) };
+  });
+  const errors = ["The T3 themes path is not a directory; the theme was not installed.",
+    `Expected a regular file: ${join(realpathSync.native(fixtures[1].t3), "userdata/themes/working-clear.json")}`];
+  assert.deepEqual(results, errors.map(error => ({ status: 1, stdout: "", stderr: `gentle-t3: ${error}\n`,
+    unchanged: true, rootExists: false, linkUnchanged: true, targetExists: false })));
+
+  const f = fixtures[0];
+  const skipped = install(f, "--no-theme");
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.ok(JSON.parse(readFileSync(f.settings)).providerInstances["gentle-shell"]);
+  assert.equal(existsSync(join(f.t3, "missing-theme-target")), false);
 });
 
 test("fresh install seeds the approved matrix and reinstall preserves edits and selection", t => {
@@ -523,6 +549,58 @@ test("the shell parser does not consume dry-run or another option as a value", t
     assert.equal(readFileSync(f.settings, "utf8"), before);
     assert.equal(existsSync(f.root), false);
   }
+});
+
+test("the shell installer rejects conflicting theme options in either order before preflight", t => {
+  const f = fixture(t);
+  const before = readFileSync(f.settings, "utf8");
+  const home = dirname(f.root);
+  const results = [["--theme", "--no-theme"], ["--no-theme", "--theme"]].map(flags => {
+    const { status, stdout, stderr } = spawnSync("/bin/sh", [join(bundle, "distribution/install.sh"),
+      "--root", f.root, "--t3-home", f.t3, ...flags], {
+      cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8",
+    });
+    assert.equal(readFileSync(f.settings, "utf8"), before);
+    assert.equal(existsSync(f.root), false);
+    return { status, stdout, stderr };
+  });
+  assert.deepEqual(results, Array(2).fill({ status: 2, stdout: "",
+    stderr: "Choose either --theme or --no-theme, not both.\n" }));
+});
+
+test("the shell installer skips the theme prompt without a controlling terminal even with PTY stdout", t => {
+  const f = fixture(t);
+  const home = dirname(f.root);
+  const missing = join(home, "missing-t3");
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gentle-shell"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  writeFileSync(join(bin, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 99 ;; esac\n', { mode: 0o700 });
+  const driver = `
+import json, os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    result = subprocess.run(sys.argv[1:], start_new_session=True, stdout=slave,
+                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
+    os.set_blocking(master, False)
+    try:
+        output = os.read(master, 65536)
+    except BlockingIOError:
+        output = b""
+    print(json.dumps([result.returncode, output.decode(), result.stderr.decode()]))
+finally:
+    os.close(slave)
+    os.close(master)
+`;
+  const result = spawnSync("python3", ["-c", driver, "/bin/sh", join(bundle, "distribution/install.sh"),
+    "--root", f.root, "--t3-home", missing], {
+    cwd: home, env: { HOME: home, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(missing), false);
+  assert.equal(existsSync(f.root), false);
+  assert.deepEqual(JSON.parse(result.stdout), [1, "",
+    "Open T3 Code and configure Antigravity first; T3 settings were not found.\n"]);
 });
 
 test("an alternate parent survives a bare reinstall and explicit drift is refused", t => {

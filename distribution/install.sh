@@ -15,8 +15,9 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry=--dry-run; shift ;;
-    --theme) theme=--theme; shift ;;
-    --no-theme) theme=--no-theme; shift ;;
+    --theme|--no-theme)
+      if [ -n "$theme" ]; then echo "Choose either --theme or --no-theme, not both." >&2; exit 2; fi
+      theme=$1; shift ;;
     --root|--t3-home|--parent-model)
       if [ "$#" -lt 2 ]; then usage >&2; exit 2; fi
       case "$2" in ""|-*) echo "Missing value for $1." >&2; exit 2 ;; esac
@@ -29,10 +30,11 @@ while [ "$#" -gt 0 ]; do
     *) usage >&2; exit 2 ;;
   esac
 done
-if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 1 ] && [ -r /dev/tty ]; then
-  printf '%s' 'Install the bundled Working Clear T3 theme? [y/N] ' >/dev/tty
+if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 1 ] && {
+  printf '%s' 'Install the bundled Working Clear T3 theme? [y/N] ' >&3
   answer=
-  IFS= read -r answer </dev/tty || true
+  IFS= read -r answer <&3 || true
+} 2>/dev/null 3<>/dev/tty; then
   case "$answer" in [yY]|[yY][eE][sS]) theme=--theme ;; *) theme=--no-theme ;; esac
 fi
 # Freeze caller-relative destinations before entering the probe workspace.
