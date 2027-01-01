@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -369,6 +369,100 @@ test("a forked session retains the copied profile override", async t => {
   })), bridgeTool);
   assert.equal(outcome?.isError, false, JSON.stringify(outcome));
   assert.equal(outcome.result.details?.gentleT3?.requestedModel, "parent-model");
+});
+
+test("session profile audit: a fork keeps its parent selection after the source is archived", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  const { sessionFile } = await rpc.send("get_state");
+  const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(selected?.isError, false);
+  const assertParentDispatch = async task => {
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+    assert.equal(outcome?.isError, false, resultText(outcome));
+    assert.equal(outcome.result.details.gentleT3.requestedModel, "parent-model");
+  };
+  await assertParentDispatch("fixture-source-before-archive");
+  const { entries } = await rpc.send("get_entries");
+  const lastUser = entries.filter(entry =>
+    entry.type === "message" && entry.message?.role === "user").at(-1);
+  assert.ok(lastUser);
+  await rpc.send("fork", { entryId: lastUser.id });
+  const { sessionFile: forkFile } = await rpc.send("get_state");
+  assert.notEqual(forkFile, sessionFile);
+  renameSync(sessionFile, sessionFile + ".archived");
+  await assertParentDispatch("fixture-fork-after-archive");
+  await rpc.send("new_session");
+  await rpc.send("switch_session", { sessionPath: forkFile });
+  await assertParentDispatch("fixture-reopened-fork");
+  assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.model),
+    ["parent-model", "parent-model", "parent-model"]);
+});
+
+test("session profile audit: status and clear reject an extra profile without changing the selection", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "moderado",
+    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+      + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model-2",
+  });
+  const profileTool = "gentle_t3_profile";
+  const run = async args => ended(await rpc.turn(call(profileTool, args)), profileTool);
+  assert.equal((await run({ action: "set", profile: "parent" }))?.isError, false);
+  const outcomes = [];
+  for (const action of ["status", "clear"]) {
+    const result = await run({ action, profile: "ultra" });
+    const status = await run({ action: "status" });
+    outcomes.push([result?.isError, resultText(result), status?.isError,
+      status?.result.details.gentleT3Profile.override]);
+  }
+  const expected = [true, "Use action status, clear, or set with a profile.", false, "parent"];
+  assert.deepEqual(outcomes, [expected, expected]);
+  assert.deepEqual(rpc.launches(), []);
+  const cleared = await run({ action: "clear" });
+  assert.equal(cleared?.isError, false);
+  assert.equal(resultText(cleared), "Session override cleared. This chat uses global profile moderado.");
+});
+
+test("session profile audit: a configured global slash selection is not a clear", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "moderado",
+    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+      + "global\texplore\tprobe-instance\tantigravity\tprobe-model-2\n"
+      + "clear\texplore\tprobe-instance\tantigravity\tprobe-model-2",
+  });
+  const models = [];
+  for (const [task, message] of [
+    ["fixture-slash-global", "/gentle-t3:profile global"],
+    ["fixture-slash-clear", "/gentle-t3:profile clear"],
+    ["fixture-configured-clear", undefined],
+  ]) {
+    if (message) await rpc.send("prompt", { message });
+    else {
+      const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+        action: "set", profile: "clear",
+      })), "gentle_t3_profile");
+      assert.equal(selected?.isError, false);
+    }
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+    assert.equal(outcome?.isError, false, resultText(outcome));
+    models.push(outcome.result.details.gentleT3.requestedModel);
+  }
+  assert.deepEqual(models, ["probe-model-2", "probe-model", "probe-model-2"]);
+  assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.model), models);
+});
+
+test("session profile audit: an unknown manual profile preserves the resolver diagnostic", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "nonexistent",
+    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model",
+  });
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-unknown-manual-profile",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.equal(resultText(outcome), "Invalid or duplicate bridge route.");
+  assert.deepEqual(rpc.launches(), []);
 });
 
 test("the parent selector accepts CRLF route files", async t => {

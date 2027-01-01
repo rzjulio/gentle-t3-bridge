@@ -76,7 +76,7 @@ export function readReceipt(entries: readonly { type: string }[], sessionId: str
 export function readProfileOverride(
   entries: readonly { type: string }[],
   allowedSessionIds: ReadonlySet<string>,
-): string | undefined {
+): string | null | undefined {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = object(entries[index]);
     if (entry?.type !== "custom" || entry.customType !== profileEntry) continue;
@@ -85,16 +85,22 @@ export function readProfileOverride(
       throw new Error("Invalid session profile override.");
     }
     if (!allowedSessionIds.has(data.sessionId)) continue;
-    if (data.profile === null) return;
+    if (data.profile === null) return null;
     if (typeof data.profile === "string") return data.profile;
     throw new Error("Invalid session profile override.");
   }
 }
 
+export interface SessionConfig {
+  routes: string;
+  profile: string | undefined;
+  forkSource?: string;
+}
+
 export function readSessionConfig(
   entries: readonly { type: string }[],
   allowedSessionIds: ReadonlySet<string>,
-): { routes: string; profile: string | undefined } | undefined {
+): SessionConfig | undefined {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = object(entries[index]);
     if (entry?.type !== "custom" || entry.customType !== configEntry) continue;
@@ -105,6 +111,9 @@ export function readSessionConfig(
       throw new Error("Invalid session routing configuration.");
     }
     if (!allowedSessionIds.has(data.sessionId)) continue;
-    return { routes: data.routes, profile: data.profile === null ? undefined : data.profile };
+    return {
+      routes: data.routes, profile: data.profile === null ? undefined : data.profile,
+      ...(typeof data.forkSource === "string" ? { forkSource: data.forkSource } : {}),
+    };
   }
 }
