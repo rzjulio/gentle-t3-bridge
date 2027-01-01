@@ -139,7 +139,8 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     const header = ctx.sessionManager.getHeader();
     if (!header || typeof header.id !== "string" || !header.id) return;
     let owner = header.id;
-    const ids = new Set([owner]);
+    const current = new Set([owner]);
+    const ids = new Set(current);
     const paths = new Set([ctx.sessionManager.getSessionFile()]);
     const entries = ctx.sessionManager.getEntries();
     let parent = header.parentSession;
@@ -149,7 +150,10 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       const own = new Set([owner]);
       let ancestor: Record<string, unknown> | undefined;
       try {
-        if (readSessionConfig(entries, own)?.forkSource === parent
+        // Older forks could bind their own checkpoint to a missing ancestor, not the direct parent.
+        if (readSessionConfig(entries, current)?.forkSource === parent
+          && readProfileOverride(entries, current) !== undefined) return current;
+        if (owner !== header.id && readSessionConfig(entries, own)?.forkSource === parent
           && readProfileOverride(entries, own) !== undefined) return ids;
         ancestor = object(JSON.parse(readFileSync(parent, "utf8").split("\n", 1)[0]));
       } catch (error) {
@@ -157,9 +161,9 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         const markers = entries.filter(entry => entry.type === "custom"
           && [configEntry, profileEntry].includes(entry.customType));
         const marker = object(object(markers[0])?.data);
-        if (!markers.length || (ids.size === 1 && markers.length === 1 && markers[0]?.type === "custom"
-          && markers[0].customType === profileEntry && marker?.sessionId === owner && marker.profile === null))
-          return Object.assign(new Set([header.id]), { legacySource: header.parentSession });
+        if (!markers.length || (markers.length === 1 && markers[0]?.type === "custom"
+          && markers[0].customType === profileEntry && marker?.sessionId === header.id && marker.profile === null))
+          return Object.assign(current, { legacySource: header.parentSession });
         return;
       }
       if (ancestor?.type !== "session" || typeof ancestor.id !== "string" || !ancestor.id || ids.has(ancestor.id)

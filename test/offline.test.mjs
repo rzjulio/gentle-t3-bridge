@@ -903,6 +903,96 @@ test("archived legacy initialization retries only its own interrupted clear", as
   }
 });
 
+async function archivedNestedFork(t) {
+  const legacy = await session(t, []);
+  const chain = [];
+  for (let depth = 0; depth < 3; depth++) {
+    await legacy.turn();
+    chain.push(await legacy.send("get_state"));
+    if (depth < 2) {
+      const { entries } = await legacy.send("get_entries");
+      await legacy.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+    }
+  }
+  const [a, b, c] = chain;
+  const snapshot = readFileSync(c.sessionFile, "utf8");
+  renameSync(a.sessionFile, a.sessionFile + ".archived");
+  return { a, b, c, write(name, markers) {
+    let parentId = JSON.parse(snapshot.trimEnd().split("\n").at(-1)).id;
+    const contents = snapshot + markers.map(([type, data], i) => {
+      const id = `marker${i}`;
+      const entry = { type: "custom", id, parentId, timestamp: new Date().toISOString(),
+        customType: `gentle-t3-${type}/v1`, data };
+      parentId = id;
+      return JSON.stringify(entry) + "\n";
+    }).join("");
+    const path = join(dirname(c.sessionFile), name + ".jsonl");
+    writeFileSync(path, contents);
+    return path;
+  } };
+}
+
+const profileMarker = (sessionId, profile) => ["profile", { sessionId, profile }];
+
+async function rejectLegacyRouting(rpc, path) {
+  await rpc.send("switch_session", { sessionPath: path });
+  const request = call(bridgeTool, { role: "explore", task: "fixture-rejected-legacy-routing" });
+  const result = ended(await rpc.turn(request), bridgeTool);
+  assert.equal(result?.isError, true);
+  assert.equal(resultText(result), "Bridge executable or routing configuration is unavailable.");
+  assert.deepEqual(rpc.launches(), []);
+  assert.deepEqual(rpc.confirmations(), []);
+}
+
+test("a nested legacy fork retries its own interrupted clear and reopens", async t => {
+  const { b, c, write } = await archivedNestedFork(t);
+  const own = profileMarker(c.sessionId, null);
+  const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+  for (const [name, markers] of [["parent", [profileMarker(b.sessionId, null)]],
+    ["active", [profileMarker(c.sessionId, "@parent")]], ["multiple", [own, own]]]) {
+    const path = write(name, markers);
+    await rejectLegacyRouting(rpc, path);
+    const { entries } = await rpc.send("get_entries");
+    assert.equal(entries.filter(entry => entry.customType === "gentle-t3-profile/v1").length, markers.length);
+    assert.ok(!entries.some(entry => entry.customType === "gentle-t3-session-config/v1"));
+  }
+  const path = write("retry", [own]);
+  for (let i = 0; i < 2; i++) {
+    const reopened = await session(t, [bridge, hostFixture], routeEnv(), false);
+    await reopened.send("switch_session", { sessionPath: path });
+    const task = "fixture-legacy-nested-retry";
+    assert.equal(ended(await reopened.turn(call(bridgeTool, { role: "explore", task })), bridgeTool)?.isError, false);
+    assert.deepEqual(reopened.launches(), [{ capabilities: "probe-model" }, {
+      launch: "t3", task, provider: "probe-instance", model: "probe-model",
+    }]);
+    assert.deepEqual(reopened.confirmations(), []);
+    const { entries } = await reopened.send("get_entries");
+    assert.equal(entries.filter(entry => entry.customType === "gentle-t3-profile/v1").length, 1);
+  }
+});
+
+test("an old nested checkpoint bound to the missing ancestor trusts only the current fork", async t => {
+  const { a, b, c, write } = await archivedNestedFork(t);
+  const checkpoint = (sessionId, forkSource) => ["session-config", {
+    sessionId, forkSource, routes: routeEnv().GENTLE_T3_ROUTES, profile: null,
+  }];
+  const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+  const saved = checkpoint(c.sessionId, a.sessionFile);
+  await rejectLegacyRouting(rpc, write("wrong-path", [profileMarker(c.sessionId, "@parent"), checkpoint(c.sessionId, a.sessionFile + ".other")]));
+  await rejectLegacyRouting(rpc, write("wrong-owner", [profileMarker(b.sessionId, null), saved]));
+  const path = write("checkpoint", [profileMarker(c.sessionId, "@parent"), saved,
+    profileMarker(b.sessionId, null), checkpoint(b.sessionId, a.sessionFile)]);
+  for (let i = 0; i < 2; i++) {
+    const reopened = await session(t, [bridge, hostFixture], routeEnv(), false);
+    await reopened.send("switch_session", { sessionPath: path });
+    const status = ended(await reopened.turn(call("gentle_t3_profile", { action: "status" })), "gentle_t3_profile");
+    assert.equal(status?.isError, false, resultText(status));
+    assert.equal(status.result.details.gentleT3Profile.override, "parent");
+    assert.deepEqual(reopened.launches(), []);
+    assert.deepEqual(reopened.confirmations(), []);
+  }
+});
+
 test("a copied dispatch receipt does not block legacy fork initialization or reopen", async t => {
   const source = await session(t, [bridge, hostFixture], routeEnv(), false);
   const task = "fixture-source-dispatch-before-fork";
