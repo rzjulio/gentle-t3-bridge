@@ -101,7 +101,7 @@ function eligible(catalog: ReturnType<typeof payload>, target: Target): boolean 
 export default function gentleT3Bridge(pi: ExtensionAPI): void {
   // Deployment comes from the operator's launch environment, not the project or tool input.
   const executable = canonical(process.env.GENTLE_T3_BRIDGE_BIN);
-  const launchRoutes = process.env.GENTLE_T3_ROUTES ?? "";
+  const launchRoutes = process.env.GENTLE_T3_ROUTES;
   const launchProfile = process.env.GENTLE_T3_PROFILE;
   const managedRoot = canonical(process.env.GENTLE_T3_MANAGED_ROOT);
   const t3Path = canonical(process.env.T3_PI_MCP_EXTENSION_PATH);
@@ -109,6 +109,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
 
   function managedInstallRoot(): string | undefined {
     if (managedRoot) return managedRoot;
+    if (launchRoutes !== undefined || launchProfile !== undefined) return;
     if (executable && basename(dirname(executable)) === "bin") {
       const candidate = dirname(dirname(executable));
       try {
@@ -119,7 +120,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   }
 
   function readGlobalConfig(): SessionConfig | undefined {
-    let config = { routes: launchRoutes, profile: launchProfile };
+    let config = { routes: launchRoutes ?? "", profile: launchProfile };
     const root = managedInstallRoot();
     if (root) {
       try {
@@ -139,35 +140,34 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     if (!header || typeof header.id !== "string" || !header.id) return;
     let owner = header.id;
     const ids = new Set([owner]);
+    const paths = new Set([ctx.sessionManager.getSessionFile()]);
+    const entries = ctx.sessionManager.getEntries();
     let parent = header.parentSession;
-    for (let depth = 0; parent && depth < 16; depth++) {
-      if (!isAbsolute(parent)) return;
+    while (parent !== undefined) {
+      if (typeof parent !== "string" || !isAbsolute(parent) || paths.has(parent)) return;
+      paths.add(parent);
+      const own = new Set([owner]);
       let ancestor: Record<string, unknown> | undefined;
       try {
+        if (readSessionConfig(entries, own)?.forkSource === parent
+          && readProfileOverride(entries, own) !== undefined) return ids;
         ancestor = object(JSON.parse(readFileSync(parent, "utf8").split("\n", 1)[0]));
       } catch (error) {
         if (object(error)?.code !== "ENOENT") return;
-        // Only a checkpoint bound to the last verified session can replace a missing parent.
-        const entries = ctx.sessionManager.getEntries();
-        const own = new Set([owner]);
-        try {
-          if (readSessionConfig(entries, own)?.forkSource === parent
-            && readProfileOverride(entries, own) !== undefined) return ids;
-          const current = new Set([header.id]);
-          if (readSessionConfig(entries, current)?.forkSource === parent
-            && readProfileOverride(entries, current) !== undefined) return current;
-          if (!entries.some(entry => entry.type === "custom"
-            && [configEntry, profileEntry].includes(entry.customType)))
-            return Object.assign(current, { legacySource: parent });
-        } catch { /* Malformed checkpoints are not usable. */ }
+        const markers = entries.filter(entry => entry.type === "custom"
+          && [configEntry, profileEntry].includes(entry.customType));
+        const marker = object(object(markers[0])?.data);
+        if (!markers.length || (ids.size === 1 && markers.length === 1 && markers[0]?.type === "custom"
+          && markers[0].customType === profileEntry && marker?.sessionId === owner && marker.profile === null))
+          return Object.assign(new Set([header.id]), { legacySource: header.parentSession });
         return;
       }
-      if (ancestor?.type !== "session" || typeof ancestor.id !== "string" || !ancestor.id) return;
+      if (ancestor?.type !== "session" || typeof ancestor.id !== "string" || !ancestor.id || ids.has(ancestor.id)
+        || (ancestor.parentSession !== undefined && typeof ancestor.parentSession !== "string")) return;
       owner = ancestor.id;
       ids.add(owner);
-      parent = typeof ancestor.parentSession === "string" ? ancestor.parentSession : undefined;
+      parent = ancestor.parentSession;
     }
-    if (parent) return;
     return ids;
   }
 
@@ -213,7 +213,8 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     if (status !== 0 && status !== 2) return;
     if (config !== saved) {
       try {
-        if (lineage.legacySource) saveProfileOverride(header.id, null);
+        if (lineage.legacySource && readProfileOverride(ctx.sessionManager.getEntries(), lineage) === undefined)
+          saveProfileOverride(header.id, null);
         saveSessionConfig(header.id, config, lineage.legacySource ?? saved?.forkSource);
       } catch {
         return;
@@ -349,17 +350,43 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     return registered.length === 1 && canonical(registered[0]?.sourceInfo?.path) === t3Path;
   }
 
+  function earlyForkCheckpoint(ctx: ExtensionContext, source: string) {
+    if (!executable || !isAbsolute(source)) return;
+    const [header, ...entries] = readFileSync(source, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (header?.type !== "session" || typeof header.id !== "string" || !header.id || header.id === sessionId
+      || typeof header.parentSession !== "string" || !isAbsolute(header.parentSession) || header.parentSession === source
+      || header.parentSession === ctx.sessionManager.getSessionFile()) return;
+    const copied = ctx.sessionManager.getEntries();
+    const known = new Set<string>([sessionId, header.id]);
+    if (readSessionConfig(copied, known) || readProfileOverride(copied, known) !== undefined) return;
+    // The cut predates the source's own checkpoint. Use its initial pin, not later profile changes.
+    const own = new Set<string>([header.id]);
+    const index = entries.findIndex(entry => entry?.type === "custom" && entry.customType === configEntry
+      && entry.data?.sessionId === header.id && entry.data.forkSource === header.parentSession);
+    if (index < 0) return;
+    const config = readSessionConfig(entries.slice(0, index + 1), own);
+    const profile = readProfileOverride(entries.slice(0, index), own);
+    if (!config || profile === undefined || (profile !== null && profile !== dynamicParentProfile
+      && !profileOptions(config).includes(profile))) return;
+    if ([0, 2].includes(routeTableStatus(config, executable) ?? -1)) return { config, profile };
+  }
+
   pi.on("session_start", (event, ctx) => {
     if (event.reason === "fork" && event.previousSessionFile
       && ctx.sessionManager.getHeader()?.parentSession === event.previousSessionFile) {
-      const config = sessionConfig(ctx);
-      const state = config && profileState(ctx, config);
-      if (config && state) {
-        try {
-          saveProfileOverride(state.sessionId, state.dynamicParent ? dynamicParentProfile : state.override ?? null);
-          saveSessionConfig(state.sessionId, config, event.previousSessionFile);
-        } catch { /* Without a checkpoint, normal lineage verification still applies. */ }
-      }
+      try {
+        const config = sessionConfig(ctx);
+        const state = config && profileState(ctx, config);
+        const checkpoint = config && state
+          ? { config, profile: state.dynamicParent ? dynamicParentProfile : state.override ?? null }
+          : !sessionLineage(ctx) ? earlyForkCheckpoint(ctx, event.previousSessionFile) : undefined;
+        if (checkpoint) {
+          const sessionId = ctx.sessionManager.getSessionId();
+          saveProfileOverride(sessionId, checkpoint.profile);
+          saveSessionConfig(sessionId, checkpoint.config, event.previousSessionFile);
+        }
+      } catch { /* Without a checkpoint, normal lineage verification still applies. */ }
     }
     publishProfileStatus(ctx);
   });

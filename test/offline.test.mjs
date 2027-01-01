@@ -377,6 +377,62 @@ test("a forked session retains the copied profile override", async t => {
   assert.equal(outcome.result.details?.gentleT3?.requestedModel, "parent-model");
 });
 
+test("17 successive legacy forks can still dispatch", async t => {
+  const source = await session(t, []);
+  for (let i = 0; i < 17; i++) {
+    await source.turn();
+    const { entries } = await source.send("get_entries");
+    await source.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+  }
+  await source.turn();
+  const { sessionFile } = await source.send("get_state");
+  const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+  await rpc.send("switch_session", { sessionPath: sessionFile });
+  const task = "fixture-deep-fork";
+  const request = call(bridgeTool, { role: "explore", task });
+  const outcome = ended(await rpc.turn(request), bridgeTool);
+  assert.equal(outcome?.isError, false, resultText(outcome));
+  assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+    launch: "t3", task, provider: "probe-instance", model: "probe-model",
+  }]);
+  const cycle = join(dirname(sessionFile), "cycle.jsonl");
+  const [header, ...records] = readFileSync(sessionFile, "utf8").split("\n");
+  writeFileSync(cycle, [JSON.stringify({ ...JSON.parse(header), parentSession: cycle }), ...records].join("\n"));
+  await rpc.send("switch_session", { sessionPath: cycle });
+  const rejected = ended(await rpc.turn(request), bridgeTool);
+  assert.equal(rejected?.isError, true);
+  assert.equal(resultText(rejected), "Bridge executable or routing configuration is unavailable.");
+  assert.equal(rpc.launches().length, 2);
+});
+
+for (const scenario of ["a truncated parent", "an archived grandparent"]) {
+  test(`a fork checkpoint survives ${scenario}`, async t => {
+    const source = await session(t, [bridge, hostFixture], routeEnv());
+    await source.turn(call("gentle_t3_profile", { action: "set", profile: "parent" }));
+    await source.turn();
+    await source.turn();
+    const first = (await source.send("get_state")).sessionFile;
+    const forkAt = async index => {
+      const { entries } = await source.send("get_entries");
+      const user = entries.filter(entry => entry.message?.role === "user")[index];
+      await source.send("fork", { entryId: user.id });
+      await source.turn();
+      return (await source.send("get_state")).sessionFile;
+    };
+    let child = await forkAt(2);
+    if (scenario === "a truncated parent") writeFileSync(first, "{");
+    else {
+      renameSync(first, first + ".archived");
+      child = await forkAt(1);
+    }
+    const rpc = await session(t, [bridge, hostFixture], routeEnv());
+    await rpc.send("switch_session", { sessionPath: child });
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task: scenario })), bridgeTool);
+    assert.equal(outcome?.isError, false, resultText(outcome));
+    assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.model), ["parent-model"]);
+  });
+}
+
 test("session profile audit: a fork keeps its parent selection after the source is archived", async t => {
   const rpc = await session(t, [bridge, hostFixture], routeEnv());
   const { sessionFile } = await rpc.send("get_state");
@@ -561,6 +617,27 @@ test("managed changes require fresh approval without replacing the pinned destin
     rpc.answers.push(true);
     await assertPinned();
   }
+});
+
+test("explicit environment routes and profile win with an installed resolver", async t => {
+  const root = mkdtempSync(join(tmpdir(), "gt3-manual-installed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin/gentle-t3-bridge");
+  mkdirSync(dirname(bin));
+  copyFileSync(process.env.GENTLE_T3_BRIDGE_BIN, bin);
+  writeFileSync(join(root, "installation.json"), JSON.stringify({ owner: "gentle-t3-bridge/v1", root: realpathSync(root) }));
+  const routes = "gentle-t3-routes/v1\nmanual\texplore\tprobe-instance\tantigravity\tprobe-model";
+  writeFileSync(join(root, "profile"), "managed\n");
+  writeFileSync(join(root, "routes.tsv"), routes.replace("manual", "managed").replace("probe-model", "probe-model-2"));
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_BRIDGE_BIN: bin, GENTLE_T3_ROUTES: routes, GENTLE_T3_PROFILE: "manual",
+  }, false);
+  const task = "fixture-manual-installed";
+  const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+  assert.equal(outcome?.isError, false, resultText(outcome));
+  assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+    launch: "t3", task, provider: "probe-instance", model: "probe-model",
+  }]);
 });
 
 test("an environment-based resolver under a bin directory stays unmanaged", async t => {
@@ -784,6 +861,44 @@ test("a pre-upgrade fork initializes without its archived source and reopens", a
     const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
     await rpc.send("switch_session", { sessionPath: forkFile });
     assert.equal(ended(await rpc.turn(request), bridgeTool)?.result.details.gentleT3?.requestedModel, "probe-model");
+    assert.deepEqual(rpc.confirmations(), []);
+  }
+});
+
+test("archived legacy initialization retries only its own interrupted clear", async t => {
+  const legacy = await session(t, []);
+  await legacy.turn();
+  const { sessionFile } = await legacy.send("get_state");
+  const { entries } = await legacy.send("get_entries");
+  await legacy.send("fork", { entryId: entries.find(entry => entry.message?.role === "user").id });
+  await legacy.turn();
+  const { sessionFile: forkFile, sessionId } = await legacy.send("get_state");
+  const snapshot = readFileSync(forkFile, "utf8");
+  const parentId = JSON.parse(snapshot.trimEnd().split("\n").at(-1)).id;
+  renameSync(sessionFile, sessionFile + ".archived");
+  for (const [owner, profile] of [["foreign", null], [sessionId, "@parent"], [sessionId, null]]) {
+    const path = join(dirname(forkFile), `retry-${owner}-${profile}.jsonl`);
+    const contents = snapshot + JSON.stringify({ type: "custom", id: "cleared1", parentId,
+      timestamp: new Date().toISOString(), customType: "gentle-t3-profile/v1", data: { sessionId: owner, profile } }) + "\n";
+    writeFileSync(path, contents);
+    const rpc = await session(t, [bridge, hostFixture], routeEnv(), false);
+    await rpc.send("switch_session", { sessionPath: path });
+    const task = "fixture-legacy-retry";
+    const outcome = ended(await rpc.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+    if (owner !== sessionId || profile !== null) {
+      assert.equal(outcome?.isError, true);
+      assert.equal(resultText(outcome), "Bridge executable or routing configuration is unavailable.");
+      assert.deepEqual(rpc.launches(), []);
+      assert.deepEqual(readFileSync(path, "utf8").split("\n").slice(0, contents.trimEnd().split("\n").length), contents.trimEnd().split("\n"));
+      assert.ok(!(await rpc.send("get_entries")).entries.some(entry => entry.customType === "gentle-t3-session-config/v1"));
+    } else {
+      assert.equal(outcome?.isError, false, resultText(outcome));
+      assert.deepEqual(rpc.launches(), [{ capabilities: "probe-model" }, {
+        launch: "t3", task, provider: "probe-instance", model: "probe-model",
+      }]);
+      const { entries } = await rpc.send("get_entries");
+      assert.equal(entries.filter(entry => entry.customType === "gentle-t3-profile/v1").length, 1);
+    }
     assert.deepEqual(rpc.confirmations(), []);
   }
 });
