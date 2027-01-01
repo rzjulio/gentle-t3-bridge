@@ -79,6 +79,7 @@ Proposed example, **not a working configuration**:
 ```
 
 - Resolve the active profile once at task admission and freeze that choice for that task. Apply changes to later launches only. On resume, recover the same task association or report it unavailable.
+- A `/gentle-t3:profile` session override is intentionally separate from the global profile file. It survives resuming the same Pi chat; a new chat starts from the global profile. The virtual `parent` selection resolves to the inherited T3 provider/model per task and inherits its options.
 - Use exact registered role keys. Check the live model catalog before accepting a target. Resolve instance, driver, model and supported option values together. Look up Neon by its catalog entry, not a guessed CLI slug. Reject duplicate, malformed or ambiguous choices.
 - Preserve normal Pi execution for unmapped roles. A configured external route must not silently fall back to another provider, account or paid model. If T3 is absent, leave normal standalone use intact and make unavailable external routes explicit.
 - Keep settings local to the user. Untrusted repository content, prompts, model output and child responses cannot select arbitrary accounts, grant permissions, override routes or initiate remote work.

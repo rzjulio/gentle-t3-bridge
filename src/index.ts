@@ -1,15 +1,20 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { object, observe, readReceipt, receiptEntry, requestIdPattern, type Receipt } from "./receipts.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import {
+  configEntry, object, observe, profileEntry, readProfileOverride, readReceipt, readSessionConfig, receiptEntry,
+  requestIdPattern, type Receipt,
+} from "./receipts.ts";
 
 const exec = promisify(execFile);
 const capabilities = "mcp__t3-code__orchestrator_capabilities";
 const delegate = "mcp__t3-code__delegate_task";
 const idPattern = /^[A-Za-z0-9_.:/-]{1,200}$/;
+const dynamicParentProfile = "@parent";
+const configuredParentProfile = "@saved-parent";
 
 const failure = (text: string) => ({
   content: [{ type: "text" as const, text }], details: {}, isError: true,
@@ -27,8 +32,34 @@ function payload(result: unknown) {
 
 type Target = {
   providerInstanceId: string; model: string; driver?: string;
-  options: Record<string, string | boolean>;
+  options?: Record<string, string | boolean>;
 };
+
+function configuredProfiles(routes: string): string[] {
+  const [first, ...rows] = routes.split(/\r?\n/);
+  if (first !== "gentle-t3-routes/v1") return [];
+  const profiles = new Set<string>();
+  for (const row of rows) {
+    const value = row.split("\t", 1)[0];
+    if (value && idPattern.test(value)) profiles.add(value);
+  }
+  return [...profiles];
+}
+
+function configuredRole(routes: string, role: string): boolean {
+  const lines = routes.split(/\r?\n/);
+  const versioned = lines[0] === "gentle-t3-routes/v1";
+  const rows = versioned ? lines.slice(1) : lines;
+  return rows.some(row => row.split("\t")[versioned ? 1 : 0] === role);
+}
+
+function inheritedTarget(catalog: ReturnType<typeof payload>): Target | undefined {
+  const providerInstanceId = catalog?.inheritedProviderInstanceId;
+  const model = catalog?.inheritedModel;
+  if (typeof providerInstanceId !== "string" || !idPattern.test(providerInstanceId)
+    || typeof model !== "string" || !idPattern.test(model)) return;
+  return { providerInstanceId, model };
+}
 
 function parseTarget(stdout: string): Target | undefined {
   const [providerInstanceId, model, driver, ...fields] = stdout.trimEnd().split("\t");
@@ -56,7 +87,7 @@ function eligible(catalog: ReturnType<typeof payload>, target: Target): boolean 
   const models = provider.models.map(object).filter(model => model?.id === target.model);
   if (models.length !== 1) return false;
   const declared = Array.isArray(models[0]?.options) ? models[0].options.map(object) : [];
-  return Object.entries(target.options).every(([id, value]) => {
+  return Object.entries(target.options ?? {}).every(([id, value]) => {
     const options = declared.filter(option => option?.id === id);
     return options.length === 1 && Array.isArray(options[0]?.values) && options[0].values.includes(value);
   });
@@ -65,15 +96,277 @@ function eligible(catalog: ReturnType<typeof payload>, target: Target): boolean 
 export default function gentleT3Bridge(pi: ExtensionAPI): void {
   // Deployment comes from the operator's launch environment, not the project or tool input.
   const executable = canonical(process.env.GENTLE_T3_BRIDGE_BIN);
-  const routes = process.env.GENTLE_T3_ROUTES ?? "";
-  const profile = process.env.GENTLE_T3_PROFILE;
+  const launchRoutes = process.env.GENTLE_T3_ROUTES ?? "";
+  const launchProfile = process.env.GENTLE_T3_PROFILE;
+  const managedRoot = canonical(process.env.GENTLE_T3_MANAGED_ROOT);
   const t3Path = canonical(process.env.T3_PI_MCP_EXTENSION_PATH);
+  const sessionGlobalConfigs = new Map<string, { routes: string; profile: string | undefined }>();
+
+  function readGlobalConfig(): { routes: string; profile: string | undefined } | undefined {
+    let config = { routes: launchRoutes, profile: launchProfile };
+    let root = managedRoot;
+    if (!root && executable && basename(dirname(executable)) === "bin") {
+      const candidate = dirname(dirname(executable));
+      try {
+        const record = object(JSON.parse(readFileSync(join(candidate, "installation.json"), "utf8")));
+        if (record?.owner === "gentle-t3-bridge/v1" && record.root === candidate) root = candidate;
+      } catch { /* Environment-based installations are not managed by the installer. */ }
+    }
+    if (root) {
+      try {
+        config = {
+          routes: readFileSync(join(root, "routes.tsv"), "utf8"),
+          profile: readFileSync(join(root, "profile"), "utf8").trimEnd(),
+        };
+      } catch {
+        return;
+      }
+    }
+    const versioned = config.routes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1";
+    if (versioned && (config.profile === undefined || !configuredProfiles(config.routes).includes(config.profile))) return;
+    if (!versioned && config.profile !== undefined) return;
+    return config;
+  }
+
+  function sessionLineage(ctx: Pick<ExtensionContext, "sessionManager">): Set<string> | undefined {
+    const header = ctx.sessionManager.getHeader();
+    if (!header || typeof header.id !== "string" || !header.id) return;
+    const ids = new Set([header.id]);
+    let parent = header.parentSession;
+    for (let depth = 0; parent && depth < 16; depth++) {
+      if (!isAbsolute(parent)) return;
+      let ancestor: Record<string, unknown> | undefined;
+      try {
+        ancestor = object(JSON.parse(readFileSync(parent, "utf8").split("\n", 1)[0]));
+      } catch {
+        return;
+      }
+      if (ancestor?.type !== "session" || typeof ancestor.id !== "string" || !ancestor.id) return;
+      ids.add(ancestor.id);
+      parent = typeof ancestor.parentSession === "string" ? ancestor.parentSession : undefined;
+    }
+    if (parent) return;
+    return ids;
+  }
+
+  function sessionConfig(
+    ctx: Pick<ExtensionContext, "sessionManager">,
+  ): { routes: string; profile: string | undefined } | undefined {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (!sessionId) return;
+    const memory = sessionGlobalConfigs.get(sessionId);
+    if (memory) return memory;
+    const lineage = sessionLineage(ctx);
+    if (!lineage) return;
+    let config: { routes: string; profile: string | undefined } | undefined;
+    try {
+      config = readSessionConfig(ctx.sessionManager.getEntries(), lineage);
+    } catch {
+      return;
+    }
+    if (!config) {
+      config = readGlobalConfig();
+      if (!config) return;
+      try {
+        pi.appendEntry(configEntry, { sessionId, routes: config.routes, profile: config.profile ?? null });
+      } catch {
+        return;
+      }
+    }
+    const versioned = config.routes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1";
+    if (versioned && (config.profile === undefined || !configuredProfiles(config.routes).includes(config.profile))) return;
+    if (!versioned && config.profile !== undefined) return;
+    sessionGlobalConfigs.set(sessionId, config);
+    return config;
+  }
+
+  function displayProfile(value: string | undefined): string {
+    return value === dynamicParentProfile ? "parent" : value ?? "default";
+  }
+
+  function profileOptions(config: { routes: string }) {
+    const configured = configuredProfiles(config.routes);
+    return [...configured.filter(value => value !== "parent"), "parent",
+      ...(configured.includes("parent") ? [configuredParentProfile] : [])];
+  }
+
+  function requestedProfile(
+    input: string,
+    config: { routes: string },
+  ): string | undefined {
+    if (input === "parent") return dynamicParentProfile;
+    if (input === configuredParentProfile && configuredProfiles(config.routes).includes("parent")) return "parent";
+    return configuredProfiles(config.routes).includes(input) ? input : undefined;
+  }
+
+  function profileState(
+    ctx: Pick<ExtensionContext, "sessionManager">,
+    config?: ReturnType<typeof readGlobalConfig>,
+  ) {
+    const sessionId = ctx.sessionManager.getSessionId();
+    config ??= sessionConfig(ctx);
+    if (!sessionId || !config) return;
+    const lineage = sessionLineage(ctx);
+    if (!lineage) return;
+    let override: string | undefined;
+    try {
+      override = readProfileOverride(ctx.sessionManager.getEntries(), lineage);
+    } catch {
+      return;
+    }
+    const options = profileOptions(config);
+    if (override !== undefined && override !== dynamicParentProfile && !options.includes(override)) return;
+    const globalProfile = config.profile ?? "default";
+    return {
+      sessionId, global: displayProfile(globalProfile),
+      effective: displayProfile(override ?? globalProfile),
+      override: override === undefined ? undefined : displayProfile(override),
+      available: options, dynamicParent: override === dynamicParentProfile,
+    };
+  }
+
+  function publishProfileStatus(
+    ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
+    state = profileState(ctx),
+  ) {
+    if (!state) return;
+    const label = state.dynamicParent ? "parent (current)"
+      : state.effective === "parent" ? "parent (configured)" : state.effective;
+    ctx.ui.setStatus("gentle-t3-profile", `T3 profile: ${label}`
+      + `${state.override ? " (session)" : " (global)"}`);
+  }
+
+  function setProfile(
+    ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
+    requested: string | null,
+  ) {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (!sessionId) return failure("The current Pi session is unavailable.");
+    const config = sessionConfig(ctx);
+    if (!config) return failure("The global bridge profile configuration is unavailable.");
+    const selected = requested === null ? null : requestedProfile(requested, config);
+    if (selected === undefined) return failure("Unknown bridge profile: " + requested);
+    const state = profileState(ctx, config) ?? {
+      sessionId, global: config.profile ?? "default", effective: config.profile ?? "default",
+      override: undefined, available: profileOptions(config), dynamicParent: false,
+    };
+    try {
+      pi.appendEntry(profileEntry, { sessionId: state.sessionId, profile: selected });
+    } catch {
+      return failure("Could not save the session profile override.");
+    }
+    const next = {
+      ...state, effective: displayProfile(selected ?? config.profile ?? "default"),
+      override: selected === null ? undefined : displayProfile(selected),
+      dynamicParent: selected === dynamicParentProfile,
+    };
+    publishProfileStatus(ctx, next);
+    return {
+      content: [{ type: "text" as const, text:
+        selected === null
+          ? "Session override cleared. This chat uses global profile "
+            + displayProfile(config.profile ?? "default") + "."
+          : "Session profile " + (selected === dynamicParentProfile
+            ? "parent (current)" : selected === "parent"
+              ? "parent (configured)" : displayProfile(selected))
+            + " is active for this chat only.",
+      }],
+      details: { gentleT3Profile: next },
+    };
+  }
+
+  function profileResult(ctx: Pick<ExtensionContext, "sessionManager">) {
+    const state = profileState(ctx);
+    if (!state) return failure("The current Pi session is unavailable.");
+    return {
+      content: [{ type: "text" as const, text:
+        "Bridge profile: " + (state.dynamicParent ? "parent (current)"
+          : state.effective === "parent" ? "parent (configured)" : state.effective)
+          + (state.override ? " (session override)" : " (global)")
+          + ". Available: " + state.available.join(", "),
+      }],
+      details: { gentleT3Profile: state },
+    };
+  }
 
   function trusted(ctx: ExtensionToolContext, name: string): boolean {
     if (!t3Path || !ctx.tools?.some(tool => tool.name === name)) return false;
     const registered = pi.getAllTools().filter(tool => tool.name === name);
     return registered.length === 1 && canonical(registered[0]?.sourceInfo?.path) === t3Path;
   }
+
+  pi.on("session_start", (_event, ctx) => publishProfileStatus(ctx));
+  pi.on("session_info_changed", (_event, ctx) => publishProfileStatus(ctx));
+  pi.on("session_tree", (_event, ctx) => publishProfileStatus(ctx));
+
+  pi.registerTool({
+    name: "gentle_t3_profile",
+    label: "Select bridge profile for this chat",
+    description: "List, set, or clear this Pi session's bridge profile override. Use only when the user asks to change profiles. New chats continue using the global profile.",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["status", "set", "clear"] },
+        profile: { type: "string" },
+      },
+    } as never,
+    async execute(_id, params, _signal, _update, ctx) {
+      const { action, profile: selected } = params as { action?: unknown; profile?: unknown };
+      if (action === "status") return profileResult(ctx);
+      if (action === "clear") return setProfile(ctx, null);
+      if (action === "set" && typeof selected === "string") return setProfile(ctx, selected);
+      return failure("Use action status, clear, or set with a profile.");
+    },
+  });
+
+  pi.registerCommand("gentle-t3:profile", {
+    description: "Choose the Gentle T3 profile for this chat only.",
+    handler: async (args, ctx) => {
+      const sessionId = ctx.sessionManager.getSessionId();
+      if (!sessionId) return;
+      const config = sessionConfig(ctx);
+      if (!config) {
+        ctx.ui.notify("The global bridge profile configuration is unavailable.", "error");
+        return;
+      }
+      const state = profileState(ctx, config) ?? {
+        sessionId, global: config.profile ?? "default", effective: config.profile ?? "default",
+        override: undefined, available: profileOptions(config), dynamicParent: false,
+      };
+      let selected = args.trim();
+      if (selected === "clear" || selected === "global") {
+        const outcome = setProfile(ctx, null);
+        if ("isError" in outcome && outcome.isError) ctx.ui.notify(outcome.content[0].text, "error");
+        else ctx.ui.notify(outcome.content[0].text, "info");
+        return;
+      }
+      if (!selected) {
+        const labels = state.available.map(value => {
+          const label = value === "parent" ? "parent (current parent model)"
+            : value === configuredParentProfile ? "parent (configured route)" : value;
+          const active = (value === "parent" && state.dynamicParent)
+            || (value !== "parent" && value !== configuredParentProfile && value === state.effective)
+            || (value === configuredParentProfile
+              && state.effective === "parent" && !state.dynamicParent);
+          return (active ? "● " : "○ ") + label;
+        });
+        const global = "Use global profile: " + displayProfile(state.global);
+        const choice = await ctx.ui.select(
+          "Gentle T3 profile for this chat only", [global, ...labels],
+        );
+        if (!choice) return;
+        if (choice === global) selected = "";
+        else {
+          const label = choice.slice(2).split(" (", 1)[0];
+          selected = label === "parent" && choice.includes("(configured route)")
+            ? configuredParentProfile : label;
+        }
+      }
+      const outcome = selected ? setProfile(ctx, selected) : setProfile(ctx, null);
+      if ("isError" in outcome && outcome.isError) ctx.ui.notify(outcome.content[0].text, "error");
+      else ctx.ui.notify(outcome.content[0].text, "info");
+    },
+  });
 
   pi.registerTool({
     name: "gentle_t3_receipt",
@@ -117,37 +410,70 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         || typeof task !== "string" || !task.trim() || task.length > 120_000) {
         return failure("A valid role and a bounded non-empty task are required.");
       }
-      if (!executable || routes.length > 16 * 1024 || signal?.aborted) {
+      const config = sessionConfig(ctx);
+      if (!config || !executable || config.routes.length > 16 * 1024 || signal?.aborted) {
         return failure("Bridge executable or routing configuration is unavailable.");
       }
 
-      let resolved: string;
-      try {
-        const output = await exec(executable, ["resolve", role], {
-          signal, timeout: 2000, maxBuffer: 18 * 1024,
-          env: { GENTLE_T3_ROUTES: routes, ...(profile === undefined ? {} : { GENTLE_T3_PROFILE: profile }) },
-        });
-        resolved = output.stdout;
-      } catch (error) {
-        const code = object(error)?.code;
-        return failure(code === 2 ? "No route for the requested role."
-          : code === 3 ? "Invalid or duplicate bridge route." : "Bridge route resolution failed.");
+      const state = profileState(ctx, config);
+      if (!state) return failure("The current Pi session profile is invalid.");
+      const selectedProfile = state.effective;
+      let target: Target | undefined;
+      if (state.dynamicParent) {
+        if (!configuredRole(config.routes, role)) return failure("No route for the requested role.");
+        const validationProfile = config.profile;
+        try {
+          await exec(executable, ["resolve", role], {
+            signal, timeout: 2000, maxBuffer: 18 * 1024,
+            env: { GENTLE_T3_ROUTES: config.routes,
+              ...(validationProfile === undefined ? {} : { GENTLE_T3_PROFILE: validationProfile }) },
+          });
+        } catch (error) {
+          if (object(error)?.code !== 2) {
+            return failure(object(error)?.code === 3
+              ? "Invalid or duplicate bridge route." : "Bridge route resolution failed.");
+          }
+        }
+      } else {
+        let resolved: string;
+        try {
+          const output = await exec(executable, ["resolve", role], {
+            signal, timeout: 2000, maxBuffer: 18 * 1024,
+            env: { GENTLE_T3_ROUTES: config.routes,
+              ...(selectedProfile === "default" && config.profile === undefined
+                ? {} : { GENTLE_T3_PROFILE: selectedProfile }) },
+          });
+          resolved = output.stdout;
+        } catch (error) {
+          const code = object(error)?.code;
+          return failure(code === 2 ? "No route for the requested role."
+            : code === 3 ? "Invalid or duplicate bridge route." : "Bridge route resolution failed.");
+        }
+        target = parseTarget(resolved);
+        if (!target) return failure("Bridge returned an invalid route.");
       }
-      const target = parseTarget(resolved);
-      if (!target) return failure("Bridge returned an invalid route.");
-      const { providerInstanceId, model, options } = target;
       if (signal?.aborted || !trusted(ctx, capabilities) || !trusted(ctx, delegate)) {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
 
-      const catalog = await ctx.executeTool(capabilities, { search: model }, { signal });
+      let catalog = await ctx.executeTool(capabilities,
+        target ? { search: target.model } : {}, { signal });
       if (catalog.isError) return { ...catalog.result, isError: true };
+      if (!target) target = inheritedTarget(payload(catalog.result));
+      if (!target) return failure("The current parent model is unavailable for delegation.");
+      if (!eligible(payload(catalog.result), target)) {
+        if (state.dynamicParent) {
+          catalog = await ctx.executeTool(capabilities, { search: target.model }, { signal });
+          if (catalog.isError) return { ...catalog.result, isError: true };
+        }
+      }
       if (!eligible(payload(catalog.result), target)) {
         return failure("The configured provider and model are not eligible for T3 delegation.");
       }
       if (signal?.aborted || !trusted(ctx, delegate)) {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
+      const { providerInstanceId, model, options } = target;
       const base: Receipt = {
         sessionId: ctx.sessionManager.getSessionId(), requestId: "gentle-t3:" + randomUUID(),
         role, providerInstanceId, requestedModel: model, state: "dispatching",
@@ -161,7 +487,9 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       // T3 owns authorization, task state, and cancellation. In particular, aborting
       // this nested wait does not establish that a previously accepted child stopped.
       const launch = await ctx.executeTool(delegate, {
-        task, target: { providerInstanceId, model, options }, mode: "wait",
+        task, target: {
+          providerInstanceId, model, ...(options === undefined ? {} : { options }),
+        }, mode: "wait",
         timeoutMs: 40_000, clientRequestId: base.requestId,
       }, { signal }).catch(() => undefined);
       const receipt = observe(base, launch?.isError ? undefined : payload(launch?.result));

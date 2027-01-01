@@ -97,6 +97,7 @@ fn launch_pi(executable: &Path) -> io::Result<i32> {
         .args(env::args_os().skip(1))
         .env("PI_CODING_AGENT_DIR", agent)
         .env("GENTLE_T3_BRIDGE_BIN", bin.join("gentle-t3-bridge.exe"))
+        .env("GENTLE_T3_MANAGED_ROOT", root)
         .env("GENTLE_T3_PROFILE", fs::read_to_string(root.join("profile"))?.trim_end())
         .env(ROUTES, fs::read_to_string(root.join("routes.tsv"))?)
         .status()?;

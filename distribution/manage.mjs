@@ -447,6 +447,7 @@ function install(root, t3, args) {
       writeFileSync(join(stage, launcherFile), [
         "#!/bin/sh", "set -eu", "export PI_CODING_AGENT_DIR=" + shell(runtime.agent),
         "export GENTLE_T3_BRIDGE_BIN=" + shell(join(root, "bin/gentle-t3-bridge")),
+        "export GENTLE_T3_MANAGED_ROOT=" + shell(root),
         "GENTLE_T3_PROFILE=$(/bin/cat " + shell(join(root, "profile")) + ")",
         "GENTLE_T3_ROUTES=$(/bin/cat " + shell(join(root, "routes.tsv")) + ")",
         "export GENTLE_T3_PROFILE GENTLE_T3_ROUTES",

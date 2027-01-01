@@ -259,6 +259,292 @@ test("installed Codex route sends its exact thinking option to T3", async t => {
   }]);
 });
 
+test("a session profile override follows the parent without changing later chats", async t => {
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model";
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_ROUTES: routes, GENTLE_T3_PROFILE: "moderado",
+  });
+  const state = await rpc.send("get_state");
+  const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(selected?.isError, false, JSON.stringify(selected));
+  assert.equal(selected.result.details?.gentleT3Profile?.effective, "parent");
+  const invalid = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "missing",
+  })), "gentle_t3_profile");
+  assert.equal(invalid?.isError, true);
+  const ultra = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "ultra",
+  })), "gentle_t3_profile");
+  assert.equal(ultra?.isError, false, JSON.stringify(ultra));
+  const restored = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(restored?.isError, false, JSON.stringify(restored));
+  await rpc.send("new_session");
+  const later = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-new-chat",
+  })), bridgeTool);
+  assert.equal(later?.isError, false);
+  assert.equal(later.result.details?.gentleT3?.requestedModel, "probe-model");
+  await rpc.send("switch_session", { sessionPath: state.sessionFile });
+  const resumed = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-current-chat",
+  })), bridgeTool);
+  assert.equal(resumed?.isError, false);
+  assert.equal(resumed.result.details?.gentleT3?.requestedModel, "parent-model");
+  assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3"), [
+    { launch: "t3", task: "fixture-new-chat", provider: "probe-instance", model: "probe-model" },
+    {
+      launch: "t3", task: "fixture-current-chat", provider: "parent-instance",
+      model: "parent-model", inheritsOptions: true,
+    },
+  ]);
+  assert.equal(ended(await rpc.turn(call("fixture_branch_before_profile")),
+    "fixture_branch_before_profile")?.isError, false);
+  const branched = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-branched-chat",
+  })), bridgeTool);
+  assert.equal(branched?.isError, false);
+  assert.equal(branched.result.details?.gentleT3?.requestedModel, "parent-model");
+  const cleared = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "clear",
+  })), "gentle_t3_profile");
+  assert.equal(cleared?.isError, false);
+  assert.equal(cleared.result.details?.gentleT3Profile?.effective, "moderado");
+});
+
+test("a configured parent profile stays distinct from the virtual parent selector", async t => {
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "parent\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "profile:parent\texplore\tprobe-instance\tantigravity\tprobe-model-2";
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "moderado", GENTLE_T3_ROUTES: routes,
+  });
+  const configured = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "profile:parent",
+  })), "gentle_t3_profile");
+  assert.equal(configured?.isError, false, JSON.stringify(configured));
+  const literal = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-literal-profile-parent",
+  })), bridgeTool);
+  assert.equal(literal.result.details?.gentleT3?.requestedModel, "probe-model-2");
+  const saved = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "@saved-parent",
+  })), "gentle_t3_profile");
+  assert.equal(saved?.isError, false, JSON.stringify(saved));
+  assert.match(resultText(saved), /parent \(configured\)/);
+  const pinned = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-configured-parent",
+  })), bridgeTool);
+  assert.equal(pinned.result.details?.gentleT3?.requestedModel, "probe-model");
+  const dynamic = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(dynamic?.isError, false, JSON.stringify(dynamic));
+  assert.match(resultText(dynamic), /parent \(current\)/);
+  const inherited = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-dynamic-parent",
+  })), bridgeTool);
+  assert.equal(inherited.result.details?.gentleT3?.requestedModel, "parent-model");
+});
+
+test("a forked session retains the copied profile override", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  assert.equal(ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile")?.isError, false);
+  assert.equal(ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "status",
+  })), "gentle_t3_profile")?.isError, false);
+  const entries = await rpc.send("get_entries");
+  const messages = entries.entries.filter(entry =>
+    entry.type === "message" && entry.message?.role === "user");
+  assert.ok(messages.length);
+  await rpc.send("fork", { entryId: messages.at(-1).id });
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-forked-profile",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+  assert.equal(outcome.result.details?.gentleT3?.requestedModel, "parent-model");
+});
+
+test("the parent selector accepts CRLF route files", async t => {
+  const routes = "gentle-t3-routes/v1\r\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\r\n";
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "moderado", GENTLE_T3_ROUTES: routes,
+  });
+  assert.equal(ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile")?.isError, false);
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-crlf-parent",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+});
+
+test("a new chat reloads the global profile from the managed installation", async t => {
+  const root = mkdtempSync(join(tmpdir(), "gt3-live-profile-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "bin"));
+  copyFileSync(process.env.GENTLE_T3_BRIDGE_BIN, join(root, "bin/gentle-t3-bridge"));
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model-2";
+  writeFileSync(join(root, "routes.tsv"), routes);
+  writeFileSync(join(root, "profile"), "moderado\n");
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_BRIDGE_BIN: join(root, "bin/gentle-t3-bridge"),
+    GENTLE_T3_MANAGED_ROOT: root,
+  });
+  const first = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-global-before",
+  })), bridgeTool);
+  assert.equal(first.result.details?.gentleT3?.requestedModel, "probe-model");
+  const persisted = await rpc.send("get_entries");
+  assert.ok(persisted.entries.some(entry =>
+    entry.type === "custom" && entry.customType === "gentle-t3-session-config/v1"
+      && entry.data?.profile === "moderado" && entry.data?.routes.includes("probe-model")));
+  const updatedRoutes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model-2\n"
+    + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model-2";
+  writeFileSync(join(root, "routes.tsv"), updatedRoutes);
+  writeFileSync(join(root, "profile"), "ultra\n");
+  const same = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-global-same-chat",
+  })), bridgeTool);
+  assert.equal(same.result.details?.gentleT3?.requestedModel, "probe-model");
+  await rpc.send("new_session");
+  const second = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-global-after",
+  })), bridgeTool);
+  assert.equal(second.result.details?.gentleT3?.requestedModel, "probe-model-2");
+});
+
+test("an environment-based resolver under a bin directory stays unmanaged", async t => {
+  const root = mkdtempSync(join(tmpdir(), "gt3-manual-bin-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "bin"));
+  copyFileSync(process.env.GENTLE_T3_BRIDGE_BIN, join(root, "bin/gentle-t3-bridge"));
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_BRIDGE_BIN: join(root, "bin/gentle-t3-bridge"),
+  });
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-manual-bin",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+  assert.equal(outcome.result.details?.gentleT3?.requestedModel, "probe-model");
+});
+
+test("an invalid managed global profile fails closed", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(),
+    GENTLE_T3_PROFILE: "@parent",
+    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model",
+  });
+  const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(selected?.isError, true);
+  assert.match(resultText(selected), /global bridge profile configuration is unavailable/i);
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-invalid-global-profile",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 0);
+});
+
+test("the parent profile validates the whole route file before delegation", async t => {
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(),
+    GENTLE_T3_PROFILE: "moderado",
+    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore",
+  });
+  const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(selected?.isError, false, JSON.stringify(selected));
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-invalid-parent-route",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.match(resultText(outcome), /Invalid or duplicate bridge route/);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 0);
+});
+
+test("a configured profile named default remains selectable for one chat", async t => {
+  const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
+    + "default\texplore\tprobe-instance\tantigravity\tprobe-model";
+  const rpc = await session(t, [bridge, hostFixture], {
+    ...routeEnv(), GENTLE_T3_PROFILE: "moderado", GENTLE_T3_ROUTES: routes,
+  });
+  const selected = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "default",
+  })), "gentle_t3_profile");
+  assert.equal(selected?.isError, false, JSON.stringify(selected));
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-default-profile",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+});
+
+test("a malformed session override fails closed instead of using the global profile", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  const corrupted = ended(await rpc.turn(call("fixture_corrupt_profile")), "fixture_corrupt_profile");
+  assert.equal(corrupted?.isError, false, JSON.stringify(corrupted));
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-corrupt-profile",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.match(resultText(outcome), /session profile is invalid/i);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 0);
+  const recovered = ended(await rpc.turn(call("gentle_t3_profile", {
+    action: "set", profile: "parent",
+  })), "gentle_t3_profile");
+  assert.equal(recovered?.isError, false, JSON.stringify(recovered));
+  const retry = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-recovered-profile",
+  })), bridgeTool);
+  assert.equal(retry?.isError, false, JSON.stringify(retry));
+});
+
+test("a malformed profile entry with no session identity fails closed", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  assert.equal(ended(await rpc.turn(call("fixture_corrupt_profile", {
+    missingSessionId: true,
+  })), "fixture_corrupt_profile")?.isError, false);
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-missing-profile-session",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.match(resultText(outcome), /session profile is invalid/i);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 0);
+});
+
+test("a valid-shaped foreign session config is not used for routing", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  assert.equal(ended(await rpc.turn(call("fixture_forge_config")),
+    "fixture_forge_config")?.isError, false);
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-foreign-config",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, false, JSON.stringify(outcome));
+  assert.equal(outcome.result.details?.gentleT3?.requestedModel, "probe-model");
+});
+
+test("an empty profile session identity fails closed", async t => {
+  const rpc = await session(t, [bridge, hostFixture], routeEnv());
+  assert.equal(ended(await rpc.turn(call("fixture_corrupt_profile", {
+    emptySessionId: true,
+  })), "fixture_corrupt_profile")?.isError, false);
+  const outcome = ended(await rpc.turn(call(bridgeTool, {
+    role: "explore", task: "fixture-empty-profile-session",
+  })), bridgeTool);
+  assert.equal(outcome?.isError, true);
+  assert.match(resultText(outcome), /session profile is invalid/i);
+  assert.equal(rpc.launches().filter(entry => entry.launch === "t3").length, 0);
+});
+
 test("explicit Rust route reaches the pinned T3 tools once; native Gentle stays local", async t => {
   const rpc = await session(t, [gentleAgents, bridge, hostFixture], routeEnv());
   installRoles(rpc.cwd);

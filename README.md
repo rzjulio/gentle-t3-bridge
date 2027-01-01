@@ -58,6 +58,20 @@ Codex routes use the registered Gentle Shell provider. Helium and Neon use the e
 
 Matching role names do **not** connect these profiles to Gentle Shell's native reviews, Judgment Day, or `subagent_run`. The routes apply only to explicitly authorized bridge calls and do not grant native role permissions. See the [verification matrix](docs/VERIFICATION.md#explicit-bridge-verification) for real-session evidence and limits.
 
+### Change profile in the current chat
+
+Inside Pi, run:
+
+```text
+/gentle-t3:profile
+/gentle-t3:profile parent
+/gentle-t3:profile clear
+```
+
+The command changes only the current Pi/T3 chat and is visible in the status area. The special `parent` profile sends explicit bridge roles to the current parent provider and model, inheriting that selection's options. For example, it uses `mai-code-2` while the parent uses GitHub Copilot `mai-code-2`, and Sonnet 5.5 when a new parent chat starts with Sonnet 5.5.
+
+An existing configured profile such as `moderado` can also be selected for the current chat. If an installation has a saved route profile literally named `parent`, the interactive picker labels it `parent (configured route)`; from the command or tool, select `@saved-parent`. Plain `parent` always means the current parent model. The override is stored with the Pi session and survives resuming or branching that same chat. A new chat reloads and uses the global profile selected by `gentle-t3 models use`; `clear` returns the current chat to that global profile. This is a deliberate selection, not an automatic fallback after a model failure.
+
 ## Manage models
 
 On macOS, open the terminal editor with:

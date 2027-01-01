@@ -1,4 +1,6 @@
 export const receiptEntry = "gentle-t3-dispatch/v1";
+export const profileEntry = "gentle-t3-profile/v1";
+export const configEntry = "gentle-t3-session-config/v1";
 export const requestIdPattern = /^gentle-t3:[0-9a-f-]{36}$/;
 
 export function object(value: unknown): Record<string, unknown> | undefined {
@@ -68,5 +70,41 @@ export function readReceipt(entries: readonly { type: string }[], sessionId: str
     if (entry?.type !== "custom" || entry.customType !== receiptEntry) continue;
     const data = object(entry.data);
     if (data?.sessionId === sessionId && data.requestId === requestId) return data as unknown as Receipt;
+  }
+}
+
+export function readProfileOverride(
+  entries: readonly { type: string }[],
+  allowedSessionIds: ReadonlySet<string>,
+): string | undefined {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = object(entries[index]);
+    if (entry?.type !== "custom" || entry.customType !== profileEntry) continue;
+    const data = object(entry.data);
+    if (typeof data?.sessionId !== "string" || data.sessionId.length === 0 || data.sessionId.length > 2048) {
+      throw new Error("Invalid session profile override.");
+    }
+    if (!allowedSessionIds.has(data.sessionId)) continue;
+    if (data.profile === null) return;
+    if (typeof data.profile === "string") return data.profile;
+    throw new Error("Invalid session profile override.");
+  }
+}
+
+export function readSessionConfig(
+  entries: readonly { type: string }[],
+  allowedSessionIds: ReadonlySet<string>,
+): { routes: string; profile: string | undefined } | undefined {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = object(entries[index]);
+    if (entry?.type !== "custom" || entry.customType !== configEntry) continue;
+    const data = object(entry.data);
+    if (typeof data?.sessionId !== "string" || data.sessionId.length === 0 || data.sessionId.length > 2048
+      || typeof data.routes !== "string" || data.routes.length > 16 * 1024
+      || !(data.profile === null || typeof data.profile === "string")) {
+      throw new Error("Invalid session routing configuration.");
+    }
+    if (!allowedSessionIds.has(data.sessionId)) continue;
+    return { routes: data.routes, profile: data.profile === null ? undefined : data.profile };
   }
 }

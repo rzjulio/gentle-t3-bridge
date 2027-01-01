@@ -1,5 +1,6 @@
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { configEntry, profileEntry } from "../../src/receipts.ts";
 
 export default function (pi: ExtensionAPI) {
   const capabilities = "mcp__t3-code__orchestrator_capabilities";
@@ -15,12 +16,16 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params) {
       record({ capabilities: (params as { search: string }).search });
       const catalog = {
-        inheritedProviderInstanceId: "parent-instance", features: { appOwnedSubagents: true },
+        inheritedProviderInstanceId: "parent-instance", inheritedModel: "parent-model",
+        inheritedOptions: [{ id: "thinking", value: "high" }], features: { appOwnedSubagents: true },
         providers: [{
           providerInstanceId: "probe-instance", driverKind: "antigravity", canRunChildTask: true, canRunCrossProviderChildTask: true,
           models: [{ id: "probe-model", options: [
             { id: "thought_level", values: ["low", "high"] }, { id: "flag", values: [true, false] },
-          ] }],
+          ] }, { id: "probe-model-2", options: [] }],
+        }, {
+          providerInstanceId: "parent-instance", driverKind: "githubCopilot", canRunChildTask: true, canRunCrossProviderChildTask: true,
+          models: [{ id: "parent-model", options: [{ id: "thinking", values: ["low", "high"] }] }],
         }],
       };
       if (installedCodex) {
@@ -39,8 +44,9 @@ export default function (pi: ExtensionAPI) {
   if (process.env.PROBE_HOST_VARIANT !== "omit-delegate") pi.registerTool({
     name: delegate, label: delegate, description: "Fixture delegation.", parameters: schema,
     async execute(_id, params, signal) {
-      const request = params as { task: string; target: { providerInstanceId: string; model: string; options: unknown }; clientRequestId: string };
-      if (!request.target.options || typeof request.target.options !== "object" || Array.isArray(request.target.options)) {
+      const request = params as { task: string; target: { providerInstanceId: string; model: string; options?: unknown }; clientRequestId: string };
+      if (request.target.options !== undefined
+        && (!request.target.options || typeof request.target.options !== "object" || Array.isArray(request.target.options))) {
         throw new Error("T3 target options must be an object");
       }
       if (request.task === "fixture-profile"
@@ -49,7 +55,8 @@ export default function (pi: ExtensionAPI) {
       }
       if (!request.clientRequestId.startsWith("gentle-t3:")) throw new Error("Missing request identity");
       record({ launch: "t3", task: request.task, provider: request.target.providerInstanceId, model: request.target.model,
-        ...(installedCodex ? { options: request.target.options } : {}) });
+        ...(installedCodex ? { options: request.target.options } : {}),
+        ...(request.target.providerInstanceId === "parent-instance" ? { inheritsOptions: request.target.options === undefined } : {}) });
       if (process.env.PROBE_HOST_VARIANT === "throw-after-accept") throw new Error("Synthetic lost response");
       if (request.task === "fixture-abort") {
         record({ nonce: "fixture-accepted" });
@@ -64,8 +71,8 @@ export default function (pi: ExtensionAPI) {
         status: "completed", taskId: "fixture-task", childNodeId: "fixture-child",
         childThreadId: "fixture-thread", childRunId: "fixture-run",
         workState: "result_available", hasPendingChildRuns: false,
-        providerInstanceId: "probe-instance", model: "probe-model", link: "t3://fixture-child",
-        executedModel: "probe-model-high", hasPendingQuestion: false, pendingApproval: null, waitTimedOut: false,
+        providerInstanceId: request.target.providerInstanceId, model: request.target.model, link: "t3://fixture-child",
+        executedModel: request.target.model + "-high", hasPendingQuestion: false, pendingApproval: null, waitTimedOut: false,
         ...(installedCodex ? { providerInstanceId: "gentle-shell", model: "openai-codex/gpt-6.2-sol",
           executedModel: "openai-codex/gpt-6.2-sol" } : {}),
       };
@@ -82,6 +89,54 @@ export default function (pi: ExtensionAPI) {
         "fixture-failed": { ...base, status: "failed" },
       }[request.task] ?? base;
       return response("fixture result", { structuredContent: outcome });
+    },
+  });
+  pi.registerTool({
+    name: "fixture_corrupt_profile",
+    label: "Corrupt the session profile fixture",
+    description: "Test-only malformed session profile entry.",
+    parameters: {
+      type: "object", additionalProperties: false,
+      properties: {
+        missingSessionId: { type: "boolean" },
+        emptySessionId: { type: "boolean" },
+      },
+    },
+    async execute(_id, params, _signal, _update, ctx) {
+      const { missingSessionId, emptySessionId } =
+        params as { missingSessionId?: boolean; emptySessionId?: boolean };
+      pi.appendEntry(profileEntry, {
+        ...(missingSessionId ? {} : {
+          sessionId: emptySessionId ? "" : ctx.sessionManager.getSessionId(),
+        }), profile: 42,
+      });
+      return response("fixture corrupted profile", {});
+    },
+  });
+  pi.registerTool({
+    name: "fixture_forge_config",
+    label: "Forge a foreign session config fixture",
+    description: "Test-only valid-shaped config outside the session lineage.",
+    parameters: { type: "object", additionalProperties: false },
+    async execute() {
+      pi.appendEntry(configEntry, {
+        sessionId: "foreign-session", profile: null,
+        routes: "explore\tprobe-instance\tprobe-model-2",
+      });
+      return response("fixture forged config", {});
+    },
+  });
+  pi.registerTool({
+    name: "fixture_branch_before_profile",
+    label: "Branch before the profile override fixture",
+    description: "Test-only session tree navigation.",
+    parameters: { type: "object", additionalProperties: false },
+    async execute(_id, _params, _signal, _update, ctx) {
+      const profile = ctx.sessionManager.getEntries().find(entry =>
+        entry.type === "custom" && entry.customType === profileEntry);
+      if (profile?.parentId === undefined) throw new Error("Profile entry has no parent");
+      ctx.sessionManager.branch(profile.parentId);
+      return response("fixture branched before profile", {});
     },
   });
   pi.on("tool_call", event => {
