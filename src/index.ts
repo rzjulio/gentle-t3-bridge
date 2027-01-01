@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -19,6 +19,11 @@ const configuredParentProfile = "@saved-parent";
 const failure = (text: string) => ({
   content: [{ type: "text" as const, text }], details: {}, isError: true,
 });
+
+async function confirm(ctx: Pick<ExtensionContext, "hasUI" | "ui">, title: string, message: string, signal?: AbortSignal) {
+  if (!ctx.hasUI || signal?.aborted) return false;
+  try { return await ctx.ui.confirm(title, message, { timeout: 30_000, signal }) === true; } catch { return false; }
+}
 
 function canonical(path: string | undefined): string | undefined {
   if (!path || !isAbsolute(path)) return;
@@ -100,7 +105,8 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   const launchProfile = process.env.GENTLE_T3_PROFILE;
   const managedRoot = canonical(process.env.GENTLE_T3_MANAGED_ROOT);
   const t3Path = canonical(process.env.T3_PI_MCP_EXTENSION_PATH);
-  const sessionGlobalConfigs = new Map<string, SessionConfig>();
+  const sessionGlobalConfigs = new WeakMap<object, SessionConfig>();
+  const operatorConfigs = new WeakSet<SessionConfig>();
 
   function managedInstallRoot(): string | undefined {
     if (managedRoot) return managedRoot;
@@ -126,13 +132,10 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         return;
       }
     }
-    const versioned = config.routes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1";
-    if (versioned && (config.profile === undefined || !configuredProfiles(config.routes).includes(config.profile))) return;
-    if (!versioned && config.profile !== undefined) return;
     return config;
   }
 
-  function sessionLineage(ctx: Pick<ExtensionContext, "sessionManager">): Set<string> | undefined {
+  function sessionLineage(ctx: Pick<ExtensionContext, "sessionManager">): (Set<string> & { legacySource?: string }) | undefined {
     const header = ctx.sessionManager.getHeader();
     if (!header || typeof header.id !== "string" || !header.id) return;
     let owner = header.id;
@@ -151,6 +154,12 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         try {
           if (readSessionConfig(entries, own)?.forkSource === parent
             && readProfileOverride(entries, own) !== undefined) return ids;
+          const current = new Set([header.id]);
+          if (readSessionConfig(entries, current)?.forkSource === parent
+            && readProfileOverride(entries, current) !== undefined) return current;
+          if (!entries.some(entry => entry.type === "custom"
+            && [configEntry, profileEntry, receiptEntry].includes(entry.customType)))
+            return Object.assign(current, { legacySource: parent });
         } catch { /* Malformed checkpoints are not usable. */ }
         return;
       }
@@ -170,10 +179,10 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     });
   }
 
-  function sessionConfig(ctx: Pick<ExtensionContext, "sessionManager">): SessionConfig | undefined {
-    const sessionId = ctx.sessionManager.getSessionId();
-    if (!sessionId) return;
-    const memory = sessionGlobalConfigs.get(sessionId);
+  function sessionConfig(ctx: Pick<ExtensionContext, "sessionManager">, onInvalid?: () => void): SessionConfig | undefined {
+    const header = ctx.sessionManager.getHeader();
+    if (!header || !executable) return;
+    const memory = sessionGlobalConfigs.get(header);
     if (memory) return memory;
     const lineage = sessionLineage(ctx);
     if (!lineage) return;
@@ -183,19 +192,26 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     } catch {
       return;
     }
-    if (!config) {
-      config = readGlobalConfig();
-      if (!config) return;
+    const saved = config;
+    const global = readGlobalConfig();
+    config ??= global;
+    if (!config) return;
+    const env = { GENTLE_T3_ROUTES: config.routes,
+      ...(config.profile === undefined ? {} : { GENTLE_T3_PROFILE: config.profile }) };
+    const status = Buffer.byteLength(config.routes) > 16 * 1024 || Object.values(env).some(value => value.includes("\0"))
+      ? 3 : spawnSync(executable, ["resolve", "bridge-config-check"], { env, timeout: 2000 }).status;
+    if (status === 3) onInvalid?.();
+    if (status !== 0 && status !== 2) return;
+    if (!saved) {
       try {
-        saveSessionConfig(sessionId, config);
+        if (lineage.legacySource) saveProfileOverride(header.id, null);
+        saveSessionConfig(header.id, config, lineage.legacySource);
       } catch {
         return;
       }
     }
-    const versioned = config.routes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1";
-    if (versioned && (config.profile === undefined || !configuredProfiles(config.routes).includes(config.profile))) return;
-    if (!versioned && config.profile !== undefined) return;
-    sessionGlobalConfigs.set(sessionId, config);
+    if (global?.routes === config.routes && global.profile === config.profile) operatorConfigs.add(config);
+    sessionGlobalConfigs.set(header, config);
     return config;
   }
 
@@ -227,12 +243,13 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     if (!sessionId || !config) return;
     const lineage = sessionLineage(ctx);
     if (!lineage) return;
-    let override: string | undefined;
+    let savedOverride: ReturnType<typeof readProfileOverride>;
     try {
-      override = readProfileOverride(ctx.sessionManager.getEntries(), lineage) ?? undefined;
+      savedOverride = readProfileOverride(ctx.sessionManager.getEntries(), lineage);
     } catch {
       return;
     }
+    const override = savedOverride ?? undefined;
     const options = profileOptions(config);
     if (override !== undefined && override !== dynamicParentProfile && !options.includes(override)) return;
     const globalProfile = config.profile ?? "default";
@@ -241,6 +258,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       effective: displayProfile(override ?? globalProfile),
       override: override === undefined ? undefined : displayProfile(override),
       available: options, dynamicParent: override === dynamicParentProfile,
+      hasSavedOverride: savedOverride !== undefined,
     };
   }
 
@@ -259,9 +277,9 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     pi.appendEntry(profileEntry, { sessionId, profile });
   }
 
-  function setProfile(
-    ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
-    requested: string | null,
+  async function setProfile(
+    ctx: Pick<ExtensionContext, "sessionManager" | "hasUI" | "ui">,
+    requested: string | null, fromTool = false, signal?: AbortSignal,
   ) {
     const sessionId = ctx.sessionManager.getSessionId();
     if (!sessionId) return failure("The current Pi session is unavailable.");
@@ -269,6 +287,12 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     if (!config) return failure("The global bridge profile configuration is unavailable.");
     const selected = requested === null ? null : requestedProfile(requested, config);
     if (selected === undefined) return failure("Unknown bridge profile: " + requested);
+    const header = ctx.sessionManager.getHeader();
+    if (fromTool && (!await confirm(ctx, "Change Gentle T3 profile?",
+      requested === null ? "Clear the override for this chat." : `Set this chat's profile to ${requested}.`, signal)
+      || signal?.aborted || header !== ctx.sessionManager.getHeader())) {
+      return failure("Bridge profile change was not approved.");
+    }
     const state = profileState(ctx, config) ?? {
       sessionId, global: config.profile ?? "default", effective: config.profile ?? "default",
       override: undefined, available: profileOptions(config), dynamicParent: false,
@@ -346,11 +370,11 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         profile: { type: "string" },
       },
     } as never,
-    async execute(_id, params, _signal, _update, ctx) {
+    async execute(_id, params, signal, _update, ctx) {
       const { action, profile: selected } = params as { action?: unknown; profile?: unknown };
       if (selected === undefined && action === "status") return profileResult(ctx);
-      if (selected === undefined && action === "clear") return setProfile(ctx, null);
-      if (action === "set" && typeof selected === "string") return setProfile(ctx, selected);
+      if (selected === undefined && action === "clear") return setProfile(ctx, null, true, signal);
+      if (action === "set" && typeof selected === "string") return setProfile(ctx, selected, true, signal);
       return failure("Use action status, clear, or set with a profile.");
     },
   });
@@ -371,7 +395,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       };
       let selected = args.trim();
       if (selected === "clear" || (selected === "global" && !state.available.includes("global"))) {
-        const outcome = setProfile(ctx, null);
+        const outcome = await setProfile(ctx, null);
         if ("isError" in outcome && outcome.isError) ctx.ui.notify(outcome.content[0].text, "error");
         else ctx.ui.notify(outcome.content[0].text, "info");
         return;
@@ -398,7 +422,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
             ? configuredParentProfile : label;
         }
       }
-      const outcome = selected ? setProfile(ctx, selected) : setProfile(ctx, null);
+      const outcome = await setProfile(ctx, selected || null);
       if ("isError" in outcome && outcome.isError) ctx.ui.notify(outcome.content[0].text, "error");
       else ctx.ui.notify(outcome.content[0].text, "info");
     },
@@ -446,13 +470,10 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         || typeof task !== "string" || !task.trim() || task.length > 120_000) {
         return failure("A valid role and a bounded non-empty task are required.");
       }
-      const config = sessionConfig(ctx);
-      if (!config && executable && !signal?.aborted && launchRoutes.length <= 16 * 1024
-        && launchRoutes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1"
-        && (launchProfile === undefined || !configuredProfiles(launchRoutes).includes(launchProfile))
-        && !managedInstallRoot()) {
-        return failure("Invalid or duplicate bridge route.");
-      }
+      const header = ctx.sessionManager.getHeader();
+      let invalid = false;
+      const config = sessionConfig(ctx, () => { invalid = true; });
+      if (invalid) return failure("Invalid or duplicate bridge route.");
       if (!config || !executable || config.routes.length > 16 * 1024 || signal?.aborted) {
         return failure("Bridge executable or routing configuration is unavailable.");
       }
@@ -498,11 +519,18 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
 
-      let catalog = await ctx.executeTool(capabilities,
-        target ? { search: target.model } : {}, { signal });
-      if (catalog.isError) return { ...catalog.result, isError: true };
-      if (!target) target = inheritedTarget(payload(catalog.result));
+      // The unfiltered parent lookup sends neither a saved route nor task text.
+      let catalog = target ? undefined : await ctx.executeTool(capabilities, {}, { signal });
+      if (catalog?.isError) return { ...catalog.result, isError: true };
+      target ??= inheritedTarget(payload(catalog?.result));
       if (!target) return failure("The current parent model is unavailable for delegation.");
+      const optionsForApproval = target.options ?? payload(catalog?.result)?.inheritedOptions;
+      if ((!operatorConfigs.has(config) || state.hasSavedOverride) && (optionsForApproval === undefined || !await confirm(ctx,
+        "Approve saved Gentle T3 destination?", JSON.stringify({ role, ...target, options: optionsForApproval }), signal)))
+        return failure("Bridge destination was not approved.");
+      if (signal?.aborted || header !== ctx.sessionManager.getHeader()) return failure("Bridge request was interrupted.");
+      catalog ??= await ctx.executeTool(capabilities, { search: target.model }, { signal });
+      if (catalog.isError) return { ...catalog.result, isError: true };
       if (!eligible(payload(catalog.result), target)) {
         if (state.dynamicParent) {
           catalog = await ctx.executeTool(capabilities, { search: target.model }, { signal });
@@ -512,7 +540,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       if (!eligible(payload(catalog.result), target)) {
         return failure("The configured provider and model are not eligible for T3 delegation.");
       }
-      if (signal?.aborted || !trusted(ctx, delegate)) {
+      if (signal?.aborted || header !== ctx.sessionManager.getHeader() || !trusted(ctx, delegate)) {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
       const { providerInstanceId, model, options } = target;
