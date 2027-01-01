@@ -452,18 +452,21 @@ test("session profile audit: a configured global slash selection is not a clear"
   assert.deepEqual(rpc.launches().filter(entry => entry.launch === "t3").map(entry => entry.model), models);
 });
 
-test("session profile audit: an unknown manual profile preserves the resolver diagnostic", async t => {
-  const rpc = await session(t, [bridge, hostFixture], {
-    ...routeEnv(), GENTLE_T3_PROFILE: "nonexistent",
-    GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model",
+for (const profile of ["nonexistent", "", "@parent", undefined]) {
+  test(`session profile audit: invalid manual profile ${JSON.stringify(profile) ?? "(omitted)"} preserves the resolver diagnostic`, async t => {
+    const rpc = await session(t, [bridge, hostFixture], {
+      ...routeEnv(),
+      ...(profile === undefined ? {} : { GENTLE_T3_PROFILE: profile }),
+      GENTLE_T3_ROUTES: "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model",
+    });
+    const outcome = ended(await rpc.turn(call(bridgeTool, {
+      role: "explore", task: "fixture-invalid-manual-profile",
+    })), bridgeTool);
+    assert.equal(outcome?.isError, true);
+    assert.deepEqual(rpc.launches(), []);
+    assert.equal(resultText(outcome), "Invalid or duplicate bridge route.");
   });
-  const outcome = ended(await rpc.turn(call(bridgeTool, {
-    role: "explore", task: "fixture-unknown-manual-profile",
-  })), bridgeTool);
-  assert.equal(outcome?.isError, true);
-  assert.equal(resultText(outcome), "Invalid or duplicate bridge route.");
-  assert.deepEqual(rpc.launches(), []);
-});
+}
 
 test("the parent selector accepts CRLF route files", async t => {
   const routes = "gentle-t3-routes/v1\r\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\r\n";

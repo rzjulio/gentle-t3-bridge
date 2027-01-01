@@ -448,9 +448,9 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       }
       const config = sessionConfig(ctx);
       if (!config && executable && !signal?.aborted && launchRoutes.length <= 16 * 1024
-        && launchProfile !== undefined && idPattern.test(launchProfile)
         && launchRoutes.split(/\r?\n/, 1)[0] === "gentle-t3-routes/v1"
-        && !configuredProfiles(launchRoutes).includes(launchProfile) && !managedInstallRoot()) {
+        && (launchProfile === undefined || !configuredProfiles(launchRoutes).includes(launchProfile))
+        && !managedInstallRoot()) {
         return failure("Invalid or duplicate bridge route.");
       }
       if (!config || !executable || config.routes.length > 16 * 1024 || signal?.aborted) {
