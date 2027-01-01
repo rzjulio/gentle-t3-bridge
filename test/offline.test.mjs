@@ -789,23 +789,42 @@ test("a pre-upgrade fork initializes without its archived source and reopens", a
 });
 
 test("a copied dispatch receipt does not block legacy fork initialization or reopen", async t => {
-  const legacy = await session(t, []);
-  await legacy.turn();
-  const { sessionFile, sessionId } = await legacy.send("get_state");
-  const source = readFileSync(sessionFile, "utf8").trimEnd();
-  const receipt = { type: "custom", customType: "gentle-t3-dispatch/v1", id: "ab123456",
-    parentId: JSON.parse(source.split("\n").at(-1)).id, timestamp: new Date().toISOString(),
-    data: { sessionId, requestId: "gentle-t3:00000000-0000-4000-8000-000000000000", role: "explore",
-      providerInstanceId: "probe-instance", requestedModel: "probe-model", state: "completed" } };
-  await legacy.send("new_session");
-  writeFileSync(sessionFile, source + "\n" + JSON.stringify(receipt) + "\n");
-  await legacy.send("switch_session", { sessionPath: sessionFile });
-  await legacy.turn();
-  const { entries } = await legacy.send("get_entries");
-  await legacy.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
-  await legacy.turn();
-  const { sessionFile: forkFile } = await legacy.send("get_state");
-  assert.ok((await legacy.send("get_entries")).entries.some(entry => entry.id === receipt.id));
+  const source = await session(t, [bridge, hostFixture], routeEnv(), false);
+  const task = "fixture-source-dispatch-before-fork";
+  const dispatched = ended(await source.turn(call(bridgeTool, { role: "explore", task })), bridgeTool);
+  assert.equal(dispatched?.isError, false);
+  assert.deepEqual(source.launches(), [{ capabilities: "probe-model" }, {
+    launch: "t3", task, provider: "probe-instance", model: "probe-model",
+  }]);
+  const receipt = dispatched.result.details.gentleT3;
+  assert.equal(receipt.state, "completed");
+  const { sessionFile } = await source.send("get_state");
+  await source.turn();
+  const { entries } = await source.send("get_entries");
+  await source.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+  await source.turn();
+  const { sessionFile: forkFile } = await source.send("get_state");
+  assert.notEqual(forkFile, sessionFile);
+  const receiptEntries = entries => entries.filter(entry => entry.customType === "gentle-t3-dispatch/v1");
+  const original = receiptEntries(entries);
+  assert.deepEqual(original.at(-1)?.data, receipt);
+  assert.deepEqual(receiptEntries((await source.send("get_entries")).entries), original);
+  await source.send("new_session");
+
+  // Simulate the older session format in the disposable fork, repairing only links to removed entries.
+  const fork = readFileSync(forkFile, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const routingTypes = ["gentle-t3-session-config/v1", "gentle-t3-profile/v1"];
+  const removed = new Map(fork.filter(entry => routingTypes.includes(entry.customType))
+    .map(entry => [entry.id, entry.parentId]));
+  for (const type of routingTypes) assert.ok(fork.some(entry => entry.customType === type));
+  const stripped = fork.filter(entry => !removed.has(entry.id));
+  for (const entry of stripped) {
+    while (removed.has(entry.parentId)) entry.parentId = removed.get(entry.parentId);
+  }
+  writeFileSync(forkFile, stripped.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  const onDisk = readFileSync(forkFile, "utf8").trimEnd().split("\n").map(JSON.parse);
+  assert.ok(onDisk.every(entry => !routingTypes.includes(entry.customType)));
+  assert.deepEqual(receiptEntries(onDisk).map(entry => entry.data), original.map(entry => entry.data));
   renameSync(sessionFile, sessionFile + ".archived");
   const request = call(bridgeTool, { role: "explore", task: "fixture-legacy-fork" });
   for (let i = 0; i < 2; i++) {
