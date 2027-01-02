@@ -347,6 +347,25 @@ test("advisory preview: forced prompts and missing host tools skip guidance", as
   }
 });
 
+test("advisory preview: RPC reports activation rejected during an active turn", async t => {
+  const rpc = await session(t, [advisoryFixture, gentleAgents, hostFixture], advisoryEnv());
+  installRoles(rpc.cwd);
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([call("subagent_run", {
+    agent: "probe_local", task: "PROBE_CHILD_busyadvisory WAIT_FOR_ABORT", mode: "task",
+  })]) });
+  await rpc.waitForLaunch("PROBE_CHILD_busyadvisory");
+  const beforeCommand = rpc.events.length;
+  await rpc.send("prompt", { message: "/fixture-advisory-preview on" });
+  const errors = rpc.events.slice(beforeCommand).filter(event => event.type === "extension_error");
+  await rpc.send("abort");
+  await rpc.until(event => event.type === "agent_settled", start);
+  assert.deepEqual(errors, [{ type: "extension_error", extensionPath: "command:fixture-advisory-preview",
+    event: "command", error: "Advisory preview can only be enabled while Pi is idle." }]);
+  assertAdvisory((await captureTurn(rpc)).contexts[0], 0);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+});
+
 test("advisory preview: only explicitly configured advisory profiles get guidance", async t => {
   const rpc = await session(t, [advisoryFixture, gentleAgents, hostFixture], advisoryEnv());
   await rpc.send("prompt", { message: "/fixture-advisory-preview on" });

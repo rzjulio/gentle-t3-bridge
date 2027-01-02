@@ -713,7 +713,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
 
   if (!withPreview) return;
   return (ctx: Pick<ExtensionContext, "sessionManager" | "isIdle">, enabled: boolean) => {
-    if (enabled && !ctx.isIdle()) return;
+    if (enabled && !ctx.isIdle()) throw new Error("Advisory preview can only be enabled while Pi is idle.");
     previewHeader = enabled ? ctx.sessionManager.getHeader() ?? undefined : undefined;
     advisoryStart = undefined;
     refreshPreviewProfile(ctx);
