@@ -340,10 +340,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
     state = profileState(ctx),
   ) {
     if (!state) return;
-    const label = state.dynamicParent ? "parent (current)"
-      : state.effective === "parent" ? "parent (configured)" : state.effective;
-    ctx.ui.setStatus("gentle-t3-profile", `T3 profile: ${label}`
-      + `${state.override ? " (session)" : " (global)"}`);
+    ctx.ui.setStatus("gentle-t3-profile", `bridge: ${state.effective}`);
   }
 
   function saveProfileOverride(sessionId: string, profile: string | null) {

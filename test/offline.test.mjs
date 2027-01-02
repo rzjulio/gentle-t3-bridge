@@ -1052,6 +1052,18 @@ test("installed Codex route sends its exact thinking option to T3", async t => {
   }]);
 });
 
+test("the bridge status shows only the effective profile", async t => {
+  const rpc = await session(t, [bridge], advisoryEnv());
+  const bridgeStatus = event => event.type === "extension_ui_request" && event.method === "setStatus"
+    && event.statusKey === "gentle-t3-profile";
+  assert.equal((await rpc.until(bridgeStatus)).statusText, "bridge: moderado");
+  for (const [command, expected] of [["ultra", "ultra"], ["clear", "moderado"]]) {
+    const start = rpc.events.length;
+    await rpc.send("prompt", { message: `/gentle-t3:profile ${command}` });
+    assert.equal((await rpc.until(bridgeStatus, start)).statusText, `bridge: ${expected}`);
+  }
+});
+
 test("a session profile override follows the parent without changing later chats", async t => {
   const routes = "gentle-t3-routes/v1\nmoderado\texplore\tprobe-instance\tantigravity\tprobe-model\n"
     + "ultra\texplore\tprobe-instance\tantigravity\tprobe-model";
