@@ -1,12 +1,12 @@
 # 2 · Confirm one bounded consultation
 
-[Specification](SPEC.md) · S1–S5, S7, S8 · **Draft** · Requires [guidance checks](01-guidance.md)
+[Specification](SPEC.md) · S1–S5, S7, S8, S9 · **Offline prototype verified** · Requires [guidance checks](01-guidance.md)
 
 **Goal:** a user can approve one exact question without choosing a model. Start with one explicitly configured `external-research` route and one outstanding consultation per session.
 
 ## Current host boundary
 
-Pi RPC delivers a prompt and accepts a matching confirmation response. It does not prove that the complete prompt was shown or that a human responded. The public T3 delegate and capability APIs do not attest read-only or synthetic-workspace confinement; a worktree and approval mode are not substitutes. Validate the exact payload against an offline recorder. Leave production `confirm` unavailable until both guarantees can be enforced; do not fall back to manual dispatch.
+Pi RPC delivers a prompt and accepts a matching confirmation response. It does not prove that the complete prompt was shown or that a human responded. The public T3 delegate and capability APIs do not attest read-only or synthetic-workspace confinement; a worktree and approval mode are not substitutes. Validate the exact payload against an offline recorder. Leave production `confirm` unavailable until both guarantees can be enforced; do not fall back to manual dispatch. The prototype passed [offline checks and native review](../VERIFICATION.md#confirmed-consultation-prototype-phase-2); `off` and `confirm` controls are fixture-only, and existing installs remain manual.
 
 ## Work
 
