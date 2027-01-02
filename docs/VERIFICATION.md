@@ -106,7 +106,7 @@ The Rust reducer classifies normalized evidence without calling any provider, re
 
 - RED/GREEN: six public lifecycle CLI tests failed before the command existed and passed after implementation. `cargo test --locked --offline` passed 13 tests. A scratch differential against `1a3a93e` matched stdout, stderr, and exit status on 13 existing resolver and launcher cases. The documented wire example matched. The parent also passed 82 sandboxed Pi tests and 35 distribution tests.
 - Independent CLI verification found that cancellation and lost-status observations could drop the first known child ID. The new public regression failed on a missing child before the fix. It passed after retaining the identity, including rejection of a different child and delivery of the matching result; the full Rust suite passed all 14 tests.
-- Formatting was not checked by `cargo fmt --check`: `rustfmt` is absent from both installed Rust toolchains. No component download was attempted.
+- The targeted independent test and a second public CLI probe passed after the fix. The native review of `667078d` was approved and acknowledged. Formatting was not checked by `cargo fmt --check`: `rustfmt` is absent from both installed Rust toolchains. No component download was attempted.
 
 ## Installer and model CLI
 
