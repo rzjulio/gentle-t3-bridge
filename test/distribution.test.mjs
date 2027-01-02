@@ -142,7 +142,8 @@ test("confirm modes appears in the macOS shell and install help", () => {
   assert.match(sh.stdout, /\[--confirm-modes\]/);
   const cli = spawnSync(process.execPath, [manage.pathname, "--help"], { encoding: "utf8" });
   assert.equal(cli.status, 0, cli.stderr);
-  assert.match(cli.stdout, /--confirm-modes.*macOS/);
+  if (process.platform === "darwin") assert.match(cli.stdout, /--confirm-modes.*macOS/);
+  else assert.doesNotMatch(cli.stdout, /--confirm-modes/);
 });
 
 test("shell confirm modes forwards only an explicit opt-in and leaves discovery probes unmarked", t => {
