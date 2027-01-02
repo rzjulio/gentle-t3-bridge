@@ -1,6 +1,6 @@
 # Hybrid advisory delegation
 
-**Draft for review · Not implemented.** Gentle Shell may suggest a useful second opinion without the user naming an agent or model. The bridge checks permission, selects a configured T3 route and records what happened. Gentle Shell decides what to do with the answer.
+**Offline prototype verified · Production remains manual.** This design lets Gentle Shell suggest a useful second opinion without the user naming an agent or model. The bridge would check permission, select a configured T3 route and record what happened. Gentle Shell would decide what to do with the answer. The [validation record](05-validation.md) distinguishes what the offline recorder demonstrates from what public Pi and T3 still cannot guarantee.
 
 **Example:** With `economico` selected, a user asks how to reduce startup time. The orchestrator can propose comparing two approaches using an approved excerpt. The user sees the exact question and destination before anything is sent. Declining leaves the native investigation intact. Accepting does not approve future calls or replace verification.
 

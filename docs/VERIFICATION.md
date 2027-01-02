@@ -110,6 +110,33 @@ The Rust reducer classifies normalized evidence without calling any provider, re
 - Pi recorder integration: 17 expected RED failures before wiring, then 41 focused tests passed, including 18 lifecycle probes. The scratch comparison against `66b9792` matched manual and phase 2 tool output, stderr, and exit status after normalizing generated IDs. An additional revocation test initially observed a recorder launch after the mode changed during staging. After moving the send behind the bridge's final approval guard, it passed with zero launches and an interrupted local intent. The independent sandbox run passed 19 focused probes, but found the separate lifecycle receipt still read `intent`. The public lookup regression reproduced this before the fix, then passed with both receipts `interrupted`, no task identity, and zero calls. The parent full run before this last receipt-only correction passed 101 Pi, 14 Rust, and 35 distribution tests; the Windows fixture passed syntax checking, not runtime validation.
 - The focused recheck passed revocation and lost dispatch; 21 targeted Pi checks passed after the receipt fix. Native review required preserving verified task IDs before delivery and enforcing the approved wait deadline. The RPC abort first reproduced missing IDs; the deadline regression first timed out after 45 seconds. After the correction, both passed (deadline case 40.45 seconds), and sandboxed `npm test` passed all 103 tests. Review of `f69d26d` plus `db78428` was approved and acknowledged.
 
+## Final advisory compatibility checks (phase 5)
+
+Runtime revision `db78428`; macOS 27.2.1 arm64, Node 26.13.1, Pi 1.12.0, Gentle Shell 5.7.1 and Rust nightly 1.99.0 (`14cae6813`). No real T3 server or accounts were used.
+
+- `cargo test --locked --offline` (14 passed); sandboxed `npm test` (103 passed, including the real 40-second simulated deadline); `node --test test/distribution.test.mjs` (35 passed, including reinstall preservation and clean removal); `sh test/quick-install.sh` (passed); `node --check test/windows-distribution.test.mjs` (passed syntax checking only).
+- `sh distribution/build.sh <temp-output>` built the arm64 archive and `(cd <temp-output> && shasum -a 256 -c <archive>.sha256)` passed. The packaged runtime files matched `src/index.ts` and `src/receipts.ts`; no test fixtures shipped. After adding the fixture files to the extracted scratch tree, the sandboxed `node --test --test-name-pattern='advisory capture|advisory preview: native prompt|advisory confirmation: exact synthetic|advisory lifecycle: (inline|reference) presents once|abort before inline delivery' <extracted-extension>/test/offline.test.mjs` passed all 7 probes against the extracted Pi extension and Rust binary. The probes cover default manual mode, both extension orders, exact synthetic approval, and inline/reference recovery including interrupted delivery.
+- No Windows build or runtime, real T3 archive smoke, live model behavior, or production access boundary was verified. `test/t3-smoke.sh` requires a supported local T3 CLI; one was not found in the checked paths. The normal manual bridge remains available; the offline advisory controls are not shipped.
+
+### Advisory performance on macOS
+
+Measured the release Rust binary and the same pinned Pi fixture at `db78428` in disposable homes. The first attempt's external RSS sampler was denied; the delegated follow-up did not return results. The recorded run sampled RSS from inside Pi, kept the existing IP-denial policy, and verified both a blocked listen and a blocked connect (`EPERM`).
+
+The scratch driver reused the `session` and `turn` helpers from `test/offline.test.mjs` and `fixtures/advisory-preview.ts`. It archived `db78428` into temporary storage, built it with `cargo build --release --locked --offline` and ran the driver with the sandbox profile in `test/offline.sh`. Four fresh Pi processes per mode were run in alternating pairs, with eight warmups and two groups of 48 identical scripted turns per process (384 measured turns per mode). Startup is process spawn to `get_state`, **before** toggling preview. Turn latency is RPC send to `agent_settled`. An in-process command sampled current and peak RSS after warmup and at both group boundaries. A local wrapper counted Rust invocations; the first model request confirmed the expected advisory state. No host capability lookup or T3 launch occurred in either mode.
+
+| Metric | Preview off | Preview on |
+|---|---:|---:|
+| Pi ready, median (range), ms | 2,390.13 (2,168.92–2,720.98) | 2,099.79 (2,083.19–2,141.65) |
+| Toggle command, median, ms | 0.95 | 5.78 |
+| Turn latency, p50 / p95, ms | 1.22 / 1.76 | 1.22 / 1.50 |
+| Pi process peak RSS, median, MiB | 395.46 | 398.15 |
+| Current RSS growth from first to second group, MiB | 0.22–0.86 | 0.98–1.17 |
+| Resolver processes per session: startup / toggle / turns | 1 / 0 / 0 | 1 / 1 / 0 |
+
+A separate 90-sample release-binary reducer run (after 10 warmups) measured 1.31 ms p50 and 1.40 ms p95, including process startup and a 205-byte stdin request plus stdout validation. Routing and lifecycle validation stay in dependency-free Rust; TypeScript handles Pi prompt hooks, confirmation, session records and T3 tool calls. Keeping prompt composition local avoids a resolver subprocess on each turn.
+
+The scripted workload showed unchanged median turn latency, about 2.7 MiB higher median peak RSS with preview, and about 4.8 ms extra setup at activation. Startup samples cannot show a preview speedup because activation follows startup. The on-mode RSS rose slightly more over the second group; all processes exited cleanly. These short runs do not establish long-session memory bounds, real model latency, or universal compatibility.
+
 ## Installer and model CLI
 
 ### Bundled profile matrix

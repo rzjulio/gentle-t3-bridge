@@ -1,6 +1,6 @@
 # Implementation plan
 
-**Next milestone (draft):** [Hybrid advisory delegation — specification and five plans](advisory/SPEC.md). The original exploration below is historical: native execution stays native. The new work starts with offline guidance, not automatic dispatch.
+**Current milestone:** [Hybrid advisory delegation — specification and five plans](advisory/SPEC.md). The offline prototype is verified on macOS; production remains manual. The original exploration below is historical: native execution stays native.
 
 **Goal:** make a configured delegated role select a real T3 agent automatically. The user should not switch models in the composer. Keep ownership clear: Gentle Shell decides when to delegate, the bridge resolves a route, T3 starts and supervises the child, and the official Antigravity runtime performs the task.
 
