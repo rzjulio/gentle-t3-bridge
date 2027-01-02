@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 usage() {
-  echo "Usage: ./install.sh [--dry-run] [--theme|--no-theme] [--root DIRECTORY] [--t3-home DIRECTORY] [--parent-model openai-codex/MODEL]"
+  echo "Usage: ./install.sh [--dry-run] [--confirm-modes] [--theme|--no-theme] [--root DIRECTORY] [--t3-home DIRECTORY] [--parent-model openai-codex/MODEL]"
 }
 root="$HOME/.local/share/gentle-t3"
 t3_home="${T3CODE_HOME:-$HOME/.t3}"
 parent=
 dry=
+confirm_modes=
 theme=
 seen=" "
 while [ "$#" -gt 0 ]; do
@@ -15,6 +16,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry=--dry-run; shift ;;
+    --confirm-modes) confirm_modes=--confirm-modes; shift ;;
     --theme|--no-theme)
       if [ -n "$theme" ]; then echo "Choose either --theme or --no-theme, not both." >&2; exit 2; fi
       theme=$1; shift ;;
@@ -30,6 +32,8 @@ while [ "$#" -gt 0 ]; do
     *) usage >&2; exit 2 ;;
   esac
 done
+# An opted installer is not an interactive Pi host, even when invoked from one.
+if [ -n "$confirm_modes" ]; then unset GENTLE_SHELL_INTERACTIVE_HOST; fi
 # A background job can have terminal descriptors but be stopped by a read.
 if [ -z "$theme" ] && [ -z "$dry" ] && [ -t 0 ] && [ -t 1 ] &&
   groups=$(/bin/ps -o pgid= -o tpgid= -p "$$" 2>/dev/null) &&
@@ -97,5 +101,6 @@ set -- --root "$root" --t3-home "$t3_home" install --bundle "$bundle" \
   --binary "$bundle/bin/gentle-t3-bridge" --discovery "$scratch/ready.json"
 if [ -n "$parent" ]; then set -- "$@" --parent-model "$parent"; fi
 if [ -n "$dry" ]; then set -- "$@" "$dry"; fi
+if [ -n "$confirm_modes" ]; then set -- "$@" "$confirm_modes"; fi
 if [ -n "$theme" ]; then set -- "$@" "$theme"; fi
 "$node" "$bundle/manage.mjs" "$@"

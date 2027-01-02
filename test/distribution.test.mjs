@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -64,6 +64,124 @@ test("installer registers only its new T3 provider and is idempotent", t => {
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
   assert.notEqual(install(f, "--parent-model", "openai-codex/alternate").status, 0);
   assert.equal(readFileSync(f.settings, "utf8"), settingsBefore);
+});
+
+test("confirm modes is explicit, preserves legacy installs, and owns the helper through uninstall", { skip: process.platform !== "darwin" }, t => {
+  const legacy = fixture(t);
+  assert.equal(install(legacy).status, 0);
+  const bytes = path => readFileSync(path, "utf8");
+  const snapshot = f => [f.settings, ...["installation.json", "bin/launch-pi", "profile", "routes.tsv"].map(file => join(f.root, file))].map(bytes);
+  const before = snapshot(legacy);
+  assert.equal(JSON.parse(before[1]).confirmModes, undefined);
+  const helper = "lib/macos-mode-host.mjs";
+  assert.equal(existsSync(join(legacy.root, helper)), false);
+  const rejected = install(legacy, "--confirm-modes", "--dry-run");
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, "");
+  assert.equal(rejected.stderr, "gentle-t3: Mode confirmation requires a fresh installation. This installation was not upgraded.\n");
+  assert.deepEqual(snapshot(legacy), before);
+
+  const f = fixture(t);
+  f.root = join(dirname(f.root), "guard's path with spaces");
+  const pristine = bytes(f.settings);
+  const dry = install(f, "--dry-run", "--confirm-modes");
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.stderr, "");
+  assert.match(dry.stdout, /with macOS mode confirmation/);
+  assert.equal(existsSync(f.root), false);
+  assert.equal(bytes(f.settings), pristine);
+  const installed = install(f, "--confirm-modes");
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(installed.stdout, /macOS mode confirmation enabled/);
+  const protectedBefore = snapshot(f);
+  assert.equal(JSON.parse(protectedBefore[1]).confirmModes, true);
+  assert.equal(bytes(join(f.root, helper)), bytes(join(bundle, "distribution/macos-mode-host.mjs")));
+  const again = install(f);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(snapshot(f), protectedBefore);
+  const discovery = JSON.parse(bytes(f.discovery));
+  writeFileSync(discovery.pi, `
+if (process.argv.includes('--version')) {
+  console.log(process.env.GENTLE_SHELL_INTERACTIVE_HOST === undefined ? 'fixture-version' : 'marked');
+  process.exit(0);
+}
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const command = JSON.parse(line);
+  console.log(JSON.stringify({ type: 'response', id: command.id, command: command.type, success: true,
+    data: { args: process.argv.slice(2), marker: process.env.GENTLE_SHELL_INTERACTIVE_HOST ?? null,
+      profile: process.env.GENTLE_T3_PROFILE, home: process.env.PI_CODING_AGENT_DIR } }));
+});`);
+  const provider = JSON.parse(bytes(f.settings)).providerInstances["gentle-shell"];
+  const launchArgs = ['--mode', 'rpc', '--offline', '--no-session', ...[...provider.config.launchArgs.matchAll(/"(?:\\.|[^"\\])*"/g)].map(m => JSON.parse(m[0]))];
+  const env = { HOME: dirname(f.root), PATH: "/usr/bin:/bin", GENTLE_SHELL_INTERACTIVE_HOST: "1" };
+  const version = spawnSync(provider.config.binaryPath, ["--version"], { timeout: 5000, encoding: "utf8", env });
+  assert.deepEqual([version.status, version.stdout, version.stderr], [0, "fixture-version\n", ""]);
+  const launch = spawnSync(provider.config.binaryPath, launchArgs, { timeout: 5000, encoding: "utf8", env,
+    input: '{"id":"probe","type":"get_state"}\n',
+  });
+  assert.equal(launch.status, 0, launch.stderr);
+  assert.equal(launch.stderr, "");
+  assert.deepEqual(JSON.parse(launch.stdout), { type: "response", id: "probe", command: "get_state", success: true,
+    data: { args: launchArgs, marker: null, profile: "moderado", home: discovery.agent } });
+  writeFileSync(join(f.root, helper), "modified");
+  const tampered = invoke(f, "uninstall", "--yes");
+  assert.equal(tampered.status, 1);
+  assert.match(tampered.stderr, /Managed install files have changed/);
+  assert.deepEqual(snapshot(f), protectedBefore);
+  writeFileSync(join(f.root, helper), bytes(join(bundle, "distribution/macos-mode-host.mjs")));
+  const removed = invoke(f, "uninstall", "--yes");
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(existsSync(f.root), false);
+  assert.deepEqual(JSON.parse(bytes(f.settings)), f.baseline);
+});
+
+test("confirm modes appears in the macOS shell and install help", () => {
+  const sh = spawnSync("/bin/sh", [join(bundle, "distribution/install.sh"), "--help"], { encoding: "utf8" });
+  assert.equal(sh.status, 0, sh.stderr);
+  assert.match(sh.stdout, /\[--confirm-modes\]/);
+  const cli = spawnSync(process.execPath, [manage.pathname, "--help"], { encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /--confirm-modes.*macOS/);
+});
+
+test("shell confirm modes forwards only an explicit opt-in and leaves discovery probes unmarked", t => {
+  const f = fixture(t);
+  const home = dirname(f.root);
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  for (const file of ["install.sh", "probe.ts"]) copyFileSync(join(bundle, "distribution", file), join(home, file));
+  writeFileSync(join(bin, "gentle-t3-bridge"), "", { mode: 0o700 });
+  writeFileSync(join(bin, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n', { mode: 0o700 });
+  writeFileSync(join(bin, "fixture-node"), `#!/bin/sh
+if [ "$2" = discover ]; then exit 0; fi
+printf '%s\\n' "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, "gentle-shell"), `#!/bin/sh
+if [ "\${GENTLE_SHELL_INTERACTIVE_HOST-}" = 1 ]; then exit 1; fi
+if [ "$1" = auth ]; then exit 0; fi
+while [ "$1" != --extension ]; do shift; done
+base=\${2%/*}
+printf '%s\\n' "$HOME/bin/fixture-node" > "$base/node-path"
+printf '%s\\n' '{}' > "$base/discovery.json"
+`, { mode: 0o700 });
+  const settings = readFileSync(f.settings, "utf8");
+  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin` };
+  for (const opted of [true, false]) {
+    const passed = spawnSync("/bin/sh", [join(home, "install.sh"), "--root", f.root, "--t3-home", f.t3,
+      "--dry-run", ...(opted ? ["--confirm-modes"] : [])], {
+      env: { ...env, ...(opted ? { GENTLE_SHELL_INTERACTIVE_HOST: "1" } : {}) }, encoding: "utf8", timeout: 5000,
+    });
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.equal(passed.stderr, "");
+    const forwarded = passed.stdout.trimEnd().split("\n");
+    assert.deepEqual(forwarded.slice(0, 11), [join(home, "manage.mjs"), "--root", f.root, "--t3-home", f.t3,
+      "install", "--bundle", home, "--binary", join(bin, "gentle-t3-bridge"), "--discovery"]);
+    assert.match(forwarded[11], /\/ready\.json$/);
+    assert.deepEqual(forwarded.slice(12), ["--dry-run", ...(opted ? ["--confirm-modes"] : [])]);
+    assert.equal(readFileSync(f.settings, "utf8"), settings);
+    assert.equal(existsSync(f.root), false);
+  }
 });
 
 test("installer optionally publishes the bundled theme without overwriting a different theme", t => {

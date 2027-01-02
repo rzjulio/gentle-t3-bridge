@@ -1,5 +1,15 @@
 # Evidence and verification
 
+## Protected macOS permission host
+
+On macOS arm64, `GENTLE_T3_BRIDGE_BIN="$PWD/target/debug/gentle-t3-bridge" node --test test/distribution.test.mjs test/macos-mode-host.test.mjs` passed 44 tests (16 s). `sh test/quick-install.sh`, `sh -n distribution/install.sh` and `git diff --check` passed. The initial installer rejected `--confirm-modes` and did not document it. A scratch comparison with `5e52dc5` found identical exit status, stdout and stderr for rejected `--confirm-modes` input to models list/use/set/tui and uninstall on a missing installation.
+
+With temporary homes, a loopback-only network sandbox, the offline model and the simulated auth check from `test/t3-smoke.sh`:
+
+- `sh distribution/build.sh "$S/dist"`, `shasum -a 256 -c *.sha256` and the extracted `install.sh --root installed --t3-home t3 --parent-model openai-codex/gpt-6.2-sol-fixture --confirm-modes` passed. The sandbox denied compiler cache writes and the local nightly `rust-objcopy` could not load LLVM to strip debug info; cargo still produced a working binary.
+- T3 Beta 0.1.18 `thread start` / `thread send --wait --json` in one disposable thread accepted status and Normal, rejected the default change and YOLO alias, then returned the exact scripted chat nonce. No real account or graphical T3 client was exercised.
+- In Pi 1.12.0 / Gentle 5.7.1 the installed launcher blocked alternate controls and a compound message. Leaving the native Auto dialog unanswered returned a failure after expiry, and status still reported Normal with default Normal. With the host's test confirmation dependency instead of a real click, Pi reported Auto → YOLO → Normal in one session and retained the Normal default. A physical Enable click remains untested.
+
 ## Offline probe
 
 Run on macOS against already installed Pi and Gentle packages. The probe uses npm for the test command, no package installation, and no bridge runtime dependencies. The Pi peer is pinned exactly in the manifest; the runner checks the installed Pi and Gentle versions before starting. There is no dependency lockfile because the probe uses existing host packages rather than resolving a dependency tree in this repository.

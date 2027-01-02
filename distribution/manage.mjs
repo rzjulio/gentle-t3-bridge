@@ -111,6 +111,9 @@ function readOptions(args, fields, switches = []) {
 function receipt(root) {
   const data = json(readFileSync(regular(join(root, "installation.json")), "utf8"), "installation record");
   if (data?.owner !== owner || data?.root !== root) fail("Not a managed bridge installation: " + root);
+  if (data.confirmModes !== undefined && (data.confirmModes !== true || process.platform !== "darwin")) {
+    fail("Unsupported mode confirmation in the installation record.");
+  }
   return data;
 }
 
@@ -205,7 +208,9 @@ function withT3Ownership(t3, register, uninstalling = false) {
 
 const managedFiles = [cliFile, resolverFile, launcherFile, ...(windows ? ["bin/runtime"] : []), "lib/manage.mjs",
   "extension/package.json", "extension/src/index.ts", "extension/src/receipts.ts"];
-const fingerprint = root => createHash("sha256").update(JSON.stringify(managedFiles.map(file =>
+const modeHostFile = "lib/macos-mode-host.mjs";
+const installFiles = confirmModes => confirmModes ? [...managedFiles, modeHostFile] : managedFiles;
+const fingerprint = (root, confirmModes) => createHash("sha256").update(JSON.stringify(installFiles(confirmModes).map(file =>
   createHash("sha256").update(readFileSync(regular(join(root, file)))).digest("hex"),
 ))).digest("hex");
 
@@ -319,7 +324,7 @@ function publishTheme(t3, plan) {
 
 function install(root, t3, args) {
   const flags = readOptions(args, ["--bundle", "--binary", "--discovery", "--parent-model"],
-    ["--dry-run", "--theme", "--no-theme"]);
+    ["--dry-run", "--theme", "--no-theme", ...(process.platform === "darwin" ? ["--confirm-modes"] : [])]);
   if (flags["--theme"] && flags["--no-theme"]) fail("Choose either --theme or --no-theme, not both.");
   for (const k of ["--bundle", "--binary", "--discovery"]) if (!flags[k]) fail("Missing option: " + k);
   const bundle = resolve(flags["--bundle"]);
@@ -350,6 +355,13 @@ function install(root, t3, args) {
   }
   const managed = existsSync(root) ? receipt(root) : undefined;
   if (managed && managed.settings !== settings) fail("This install directory is bound to a different T3 home.");
+  if (flags["--confirm-modes"] && managed && !managed.confirmModes) {
+    fail("Mode confirmation requires a fresh installation. This installation was not upgraded.");
+  }
+  const confirmModes = managed ? managed.confirmModes === true : flags["--confirm-modes"] === true;
+  const fileSource = existsSync(join(bundle, "extension/package.json")) ? join(bundle, "extension") : bundle;
+  const modeHost = confirmModes && !managed ? regular(join(bundle,
+    ...(fileSource === bundle ? ["distribution"] : []), "macos-mode-host.mjs")) : undefined;
   const bundledTheme = flags["--theme"] ? themePlan(t3, bundle) : undefined;
   const installTheme = () => {
     if (!bundledTheme || flags["--dry-run"]) return;
@@ -358,6 +370,10 @@ function install(root, t3, args) {
       : "T3 theme Working Clear is already installed.");
   };
   if (existing && managed) {
+    if (confirmModes && (managed.fingerprint !== fingerprint(root, true)
+      || !isDeepStrictEqual(existing, managed.provider))) {
+      fail("Managed mode confirmation files or provider have changed. Nothing overwritten.");
+    }
     if (existing.enabled === false) fail("The managed Gentle Shell provider is disabled in T3. No settings changed.");
     const requested = flags["--parent-model"];
     if (requested) {
@@ -379,12 +395,12 @@ function install(root, t3, args) {
     fail("Codex model not available: " + parent + ". Select an available openai-codex model with --parent-model.");
   }
   if (flags["--dry-run"]) {
-    console.log("Would install the bridge at " + root + " and register Gentle Shell in " + settings);
+    console.log("Would install the bridge at " + root + " and register Gentle Shell in " + settings
+      + (confirmModes ? " with macOS mode confirmation" : ""));
     return;
   }
 
   requireStoppedT3(t3);
-  const fileSource = existsSync(join(bundle, "extension/package.json")) ? join(bundle, "extension") : bundle;
   const binary = regular(resolve(flags["--binary"]));
   const extension = join(root, "extension");
   const launchArgs = [
@@ -406,7 +422,7 @@ function install(root, t3, args) {
     atomic(settings, JSON.stringify(data, null, 2) + "\n", raw, lstatSync(settings).mode & 0o777, assertOwned);
   });
   if (managed) {
-    if (managed.fingerprint !== fingerprint(root)
+    if (managed.fingerprint !== fingerprint(root, confirmModes)
       || JSON.stringify(managed.provider) !== JSON.stringify(entries[providerId])) {
       fail("Interrupted installation does not match this runtime and provider. No settings changed.");
     }
@@ -436,6 +452,7 @@ function install(root, t3, args) {
     copyFileSync(binary, executable);
     chmodSync(executable, 0o700);
     copyFileSync(script, join(stage, "lib/manage.mjs"));
+    if (modeHost) copyFileSync(modeHost, join(stage, modeHostFile));
     if (windows) {
       copyFileSync(binary, join(stage, launcherFile));
       writeFileSync(join(stage, "bin/runtime"), [runtime.node, runtime.pi, runtime.agent].join("\n") + "\n");
@@ -451,14 +468,19 @@ function install(root, t3, args) {
         "GENTLE_T3_PROFILE=$(/bin/cat " + shell(join(root, "profile")) + ")",
         "GENTLE_T3_ROUTES=$(/bin/cat " + shell(join(root, "routes.tsv")) + ")",
         "export GENTLE_T3_PROFILE GENTLE_T3_ROUTES",
-        "exec " + shell(runtime.node) + " " + shell(runtime.pi) + ' "$@"', "",
+        ...(confirmModes ? ['if [ "$#" = 1 ] && [ "$1" = --version ]; then',
+          "  unset GENTLE_SHELL_INTERACTIVE_HOST",
+          "  exec " + shell(runtime.node) + " " + shell(runtime.pi) + " --version </dev/null", "fi"] : []),
+        "exec " + shell(runtime.node) + " " + (confirmModes ? shell(join(root, modeHostFile)) + " " : "")
+          + shell(runtime.pi) + ' "$@"', "",
       ].join("\n"), { mode: 0o700 });
     }
     writeFileSync(join(stage, "profile"), defaultProfile + "\n", { mode: 0o600 });
     writeFileSync(join(stage, "routes.tsv"), routeDefaults, { mode: 0o600 });
     writeFileSync(join(stage, "roles.md"), policy, { mode: 0o600 });
     writeFileSync(join(stage, "installation.json"), JSON.stringify({
-      owner, root, settings, parent, provider: entries[providerId], fingerprint: fingerprint(stage),
+      owner, root, settings, parent, provider: entries[providerId],
+      ...(confirmModes ? { confirmModes: true } : {}), fingerprint: fingerprint(stage, confirmModes),
     }), { mode: 0o600 });
     register(() => {
       if (existsSync(root)) fail("Install directory appeared concurrently; not overwritten.");
@@ -469,14 +491,15 @@ function install(root, t3, args) {
     // installer may already own or have registered it.
     if (existsSync(stage)) rmSync(stage, { recursive: true });
   }
-  console.log("Installed and registered Gentle Shell in T3.");
+  console.log(confirmModes ? "Installed and registered Gentle Shell in T3; macOS mode confirmation enabled."
+    : "Installed and registered Gentle Shell in T3.");
   installTheme();
   const shortcut = installModelShortcut(root);
   console.log("Configure models: " + modelCommand(root, shortcut));
 }
 
 function verifyUninstallFiles(root, managed) {
-  const allowed = new Set([...managedFiles, "installation.json", "roles.md", "profile", "routes.tsv", "models-lock.sqlite"]);
+  const allowed = new Set([...installFiles(managed.confirmModes), "installation.json", "roles.md", "profile", "routes.tsv", "models-lock.sqlite"]);
   const dirs = new Set(["bin", "lib", "extension", "extension/src"]);
   const directories = [];
   function check(dir, prefix = "") {
@@ -494,7 +517,7 @@ function verifyUninstallFiles(root, managed) {
     directories.push({ dir, identity, files, children });
   }
   check(root);
-  if (managed.fingerprint !== fingerprint(root)) fail("Managed install files have changed. Nothing removed.");
+  if (managed.fingerprint !== fingerprint(root, managed.confirmModes)) fail("Managed install files have changed. Nothing removed.");
   return directories;
 }
 
@@ -652,7 +675,8 @@ function models(root, [command, ...args]) {
 }
 
 const modelsUsage = "Usage: gentle-t3 models tui | list | use PROFILE | check ROLE | set PROFILE ROLE INSTANCE DRIVER MODEL [OPTION...] | remove PROFILE ROLE";
-const usage = modelsUsage + "\n       gentle-t3 uninstall [--yes]  Remove the managed bridge and its saved profiles.";
+const usage = modelsUsage + "\n       gentle-t3 uninstall [--yes]  Remove the managed bridge and its saved profiles."
+  + (process.platform === "darwin" ? "\n       install --confirm-modes  Opt in to native confirmation on a fresh macOS install." : "");
 
 function menu(title, items, selectedValue) {
   const { stdin, stdout } = process;
