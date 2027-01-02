@@ -1,8 +1,8 @@
 # 4 · Reduce repeated confirmations only where enforceable
 
-[Specification](SPEC.md) · S2–S6, S8 · **Conditional draft** · Requires [recovery checks](03-lifecycle.md)
+[Specification](SPEC.md) · S2–S6, S8 · **Gate did not pass; no grants implemented** · Requires [recovery checks](03-lifecycle.md)
 
-**Decision first:** can public host capabilities distinguish the authorized caller, confine access, and constrain every outbound byte to the approved scope? Current evidence does not establish this. If any answer is no, keep per-request confirmation and skip this feature. It is not a release dependency.
+**Decision first:** can public host capabilities distinguish the authorized caller, confine access, and constrain every outbound byte to the approved scope? The reviewed public Pi and T3 interfaces do not establish human caller identity or enforceable workspace confinement. The Pi extension also has no trusted structured T3 wake for ownership handoff. Keep per-request confirmation in isolated tests only and leave production confirmation unavailable. Do not implement or persist session grants. Re-evaluate only when the host exposes enforceable caller, access and outbound-data boundaries. This is not a release dependency.
 
 ## Work if the gate passes
 
