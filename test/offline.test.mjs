@@ -80,8 +80,8 @@ async function session(t, extensions, env = {}, confirmByDefault = true) {
     child.stdin.write(JSON.stringify({ type: "extension_ui_response", id, confirmed }) + "\n");
   }
   child.on("close", () => changed?.());
-  async function until(predicate, from = 0) {
-    const deadline = AbortSignal.timeout(12000);
+  async function until(predicate, from = 0, timeoutMs = 12000) {
+    const deadline = AbortSignal.timeout(timeoutMs);
     while (true) {
       const found = events.slice(from).find(predicate);
       if (found) return found;
@@ -306,6 +306,27 @@ test("advisory lifecycle: revocation during staging prevents dispatch", async t 
   assert.deepEqual(recorderLaunches(rpc), []);
 });
 
+test("advisory lifecycle: abort before inline delivery retains verified IDs without replay", async t => {
+  const rpc = await lifecycleSession(t, "inline-interrupted");
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([consultation]) });
+  await rpc.waitForLaunch("fixture-inline-staged");
+  await rpc.send("abort");
+  await rpc.until(event => event.type === "agent_settled", start);
+  const receipts = await dispatchEntries(rpc);
+  const saved = (await lifecycleCall(rpc, "receipt", receipts[0].requestId)).result.details.lifecycle;
+  assert.equal(saved.phase, "delivery-pending");
+  assert.match(saved.taskId, /^fixture-task-/);
+  assert.match(saved.runId, /^fixture-run-/);
+  assert.equal(receipts.at(-1).taskId, saved.taskId);
+  assert.equal(receipts.at(-1).childRunId, saved.runId);
+  assert.equal(receipts.at(-1).state, "pending");
+  assert.match(resultText(ended(await rpc.turn(consultation), bridgeTool)), /no new request/);
+  assert.deepEqual(lifecycleTrace(rpc), []);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+  assert.equal(recorderLaunches(rpc).length, 1);
+});
+
 for (const [scenario, reads] of [["inline", []], ["reference", ["status"]]]) {
   test(`advisory lifecycle: ${scenario} presents once without a redundant status read`, async t => {
     const rpc = await lifecycleSession(t, scenario);
@@ -369,6 +390,23 @@ for (const [scenario, phase] of [["dispatch-lost", "unknown"], ["wait-expired", 
     assert.deepEqual(t3Counts(rpc), [0, 0]);
   });
 }
+
+test("advisory lifecycle: deadline expires without an RPC abort and retains known work", async t => {
+  const rpc = await lifecycleSession(t, "wait-aborted");
+  const start = rpc.events.length;
+  const began = performance.now();
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([consultation]) });
+  await rpc.waitForLaunch("fixture-lifecycle-accepted");
+  await rpc.until(event => event.type === "agent_settled", start, 45_000);
+  assert.ok(performance.now() - began >= 39_000, "The recorder ended before the approved wait window");
+  const [{ requestId }] = await dispatchEntries(rpc);
+  const saved = (await lifecycleCall(rpc, "receipt", requestId)).result.details.lifecycle;
+  assert.equal(saved.phase, "pending");
+  assert.match(saved.taskId, /^fixture-task-/);
+  assert.deepEqual(lifecycleTrace(rpc), []);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+  assert.equal(recorderLaunches(rpc).length, 1);
+});
 
 test("advisory lifecycle: aborted bounded wait does not cancel known work", async t => {
   const rpc = await lifecycleSession(t, "wait-aborted");

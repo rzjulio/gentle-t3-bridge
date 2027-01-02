@@ -114,7 +114,8 @@ type OfflineRecorder = Readonly<{
   origin: string; workspace: string; task: string;
   confirm(ctx: ExtensionToolContext, preview: string, signal?: AbortSignal): Promise<boolean>;
   lifecycle?(ctx: ExtensionToolContext, callId: string, intent: Receipt): {
-    observe(observation: ReturnType<typeof payload>): ReturnType<typeof failure>;
+    observe(observation: ReturnType<typeof payload>, signal?: AbortSignal):
+      ReturnType<typeof failure> | Promise<ReturnType<typeof failure>>;
     notSent(): void;
   };
 }>;
@@ -772,7 +773,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
       }
       const launch = await ctx.executeTool(dispatchTool, { ...outbound, clientRequestId: base.requestId }, { signal })
         .catch(() => undefined);
-      if (completeLifecycle) return completeLifecycle.observe(launch?.isError ? undefined : payload(launch?.result));
+      if (completeLifecycle) return completeLifecycle.observe(launch?.isError ? undefined : payload(launch?.result), signal);
       const receipt = observe(base, launch?.isError ? undefined : payload(launch?.result));
 
       let saved = false;

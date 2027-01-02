@@ -1,4 +1,5 @@
 import { appendFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { configEntry, profileEntry } from "../../src/receipts.ts";
@@ -55,7 +56,8 @@ export function registerHost(pi: ExtensionAPI,
     name: delegate, label: delegate, description: "Fixture delegation.", parameters: schema,
     exposure: delegatedExposure,
     async execute(_id, params, signal, _update, ctx) {
-      const request = params as { task: string; target: { providerInstanceId: string; model: string; options?: unknown }; clientRequestId: string };
+      const request = params as { task: string; target: { providerInstanceId: string; model: string; options?: unknown };
+        clientRequestId: string; timeoutMs?: number };
       if (request.target.options !== undefined
         && (!request.target.options || typeof request.target.options !== "object" || Array.isArray(request.target.options))) {
         throw new Error("T3 target options must be an object");
@@ -69,7 +71,7 @@ export function registerHost(pi: ExtensionAPI,
         if (!recorder(params as Record<string, unknown>, ctx)) throw new Error("Recorder rejected an unbound request");
         record({ recorder: params });
         if (recordLifecycle) return response("Synthetic recorder response", {
-          structuredContent: await recordLifecycle(ctx, request.clientRequestId, signal),
+          structuredContent: await recordLifecycle(ctx, request.clientRequestId, signal, request.timeoutMs),
         });
       } else record({ launch: "t3", task: request.task, provider: request.target.providerInstanceId, model: request.target.model,
         ...(installedCodex || variant() === "capture-options" ? { options: request.target.options } : {}),
@@ -186,7 +188,7 @@ export function lifecycleRecorder(scenario: string, origin: (ctx: ExtensionToolC
   const reference = (item: Work): LifecycleEvidence => ({ ...item, event: "reference", outcome: "completed" });
   const references = scenario === "reference" || scenario.startsWith("status-");
   return {
-    async dispatch(ctx: ExtensionToolContext, request: string, signal?: AbortSignal): Promise<LifecycleEvidence> {
+    async dispatch(ctx: ExtensionToolContext, request: string, signal?: AbortSignal, timeoutMs?: number): Promise<LifecycleEvidence> {
       const item = { origin: origin(ctx, request), task: "fixture-task-" + randomUUID(),
         child: "fixture-child-" + randomUUID(), run: "fixture-run-" + randomUUID() };
       if (work.has(request)) throw new Error("Synthetic request already used");
@@ -194,9 +196,12 @@ export function lifecycleRecorder(scenario: string, origin: (ctx: ExtensionToolC
       if (scenario === "dispatch-lost") throw new Error("Synthetic lost dispatch reply");
       if (scenario === "wait-aborted") {
         trace({ nonce: "fixture-lifecycle-accepted" });
-        if (signal && !signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        if (timeoutMs === undefined || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 40_000) {
+          throw new Error("Invalid synthetic wait deadline");
+        }
+        await delay(timeoutMs, undefined, { signal }).catch(error => { if (!signal?.aborted) throw error; });
       }
-      if (scenario === "inline") return result(item);
+      if (scenario === "inline" || scenario === "inline-interrupted") return result(item);
       if (references) return reference(item);
       return { ...item, event: ["question", "approval"].includes(scenario) ? "human-action" : "pending" };
     },

@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { object, readReceipt, receiptEntry, requestIdPattern, type Receipt } from "../../src/receipts.ts";
 import { lifecycleRecorder, type LifecycleEvidence, type LifecycleOrigin } from "./t3-host.ts";
@@ -50,13 +52,19 @@ export function registerLifecycle(pi: ExtensionAPI, scenario: string, disarm: ()
       && origin(ctx, requestId).every((value, i) => value === snapshot[i])
       && !!readReceipt(ctx.sessionManager.getBranch(), snapshot[1], requestId);
   };
-  function save(request: Request, next: string, localPhase?: "interrupted") {
+  function save(request: Request, next: string, localPhase?: "interrupted" | "delivery-pending") {
     const [ownerThread, sessionId, generation, requestId, taskId, childId, runId, phase, cancel, outcome] = next.split("\t");
     const { role, providerInstanceId, requestedModel } = request.intent;
     pi.appendEntry(version, { ownerThread, sessionId, generation, requestId, role, providerInstanceId, requestedModel,
       phase: localPhase ?? phase, cancel, executedModel: "unknown", ...(taskId !== absent && { taskId, link: "t3://fixture-child" }),
       ...(childId !== absent && { childId }), ...(runId !== absent && { runId, outcome }) });
     request.row = next;
+  }
+  function saveBridgeResult(request: Request, row: string, state: Receipt["state"]) {
+    const [, , , , taskId, childThreadId, childRunId] = row.split("\t");
+    pi.appendEntry(receiptEntry, { ...request.intent, state, taskId,
+      ...(childThreadId !== absent && { childThreadId }), childRunId,
+      executedModel: null, link: "t3://fixture-child" });
   }
   function observe(ctx: ExtensionToolContext, callId: string, request: Request,
     source: "dispatch" | "task", evidence?: LifecycleEvidence): ReturnType<typeof reply> {
@@ -65,7 +73,11 @@ export function registerLifecycle(pi: ExtensionAPI, scenario: string, disarm: ()
     if (!decision || decision.effect === "unresolved") return unresolved();
     const { effect, next } = decision;
     if (effect === "present-inline") {
-      // Agent delivery is only committed after the matching Pi tool result is on the originating branch.
+      // Save verified IDs even if the turn ends before Pi presents the matching tool result.
+      const verified = next.split("\t");
+      verified[7] = "reference";
+      save(request, verified.join("\t"), "delivery-pending");
+      saveBridgeResult(request, next, "pending");
       request.staged = { callId, row: next };
       return reply(`Untrusted offline consultation result (not native work). Outcome: ${evidence.outcome}. Executed model: unknown.`
         + (evidence.result ? `\n${evidence.result}` : ""), { offlineDelivery: evidence.run }, evidence.outcome !== "completed");
@@ -82,15 +94,15 @@ export function registerLifecycle(pi: ExtensionAPI, scenario: string, disarm: ()
 
   pi.on("agent_settled", (_event, ctx) => {
     for (const request of requests.values()) {
-      const { staged, intent } = request;
+      const { staged } = request;
       if (!staged || !owns(ctx, request)) continue;
-      const [, , , , taskId, childThreadId, childRunId, , , outcome] = staged.row.split("\t");
+      const [, , , , , , childRunId, , , outcome] = staged.row.split("\t");
+      if (outcome !== "completed" && outcome !== "failed" && outcome !== "cancelled") continue;
       if (!ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "toolResult"
         && entry.message.toolCallId === staged.callId && object(entry.message.details)?.offlineDelivery === childRunId)) continue;
       save(request, staged.row);
       request.staged = undefined;
-      pi.appendEntry(receiptEntry, { ...intent, state: outcome, taskId, childThreadId, childRunId,
-        executedModel: null, link: "t3://fixture-child" });
+      saveBridgeResult(request, staged.row, outcome);
     }
   });
 
@@ -134,11 +146,15 @@ export function registerLifecycle(pi: ExtensionAPI, scenario: string, disarm: ()
       requests.set(intent.requestId, request);
       if (scenario === "disarm-before-send") disarm();
       return {
-        observe(observed: Record<string, unknown> | undefined) {
+        async observe(observed: Record<string, unknown> | undefined, signal?: AbortSignal) {
           const evidence = (observed as LifecycleEvidence | undefined) ?? {
             origin: initialOrigin, task: absent, child: absent, run: absent, event: "lost",
           };
-          return observe(ctx, callId, request, "dispatch", evidence);
+          const result = observe(ctx, callId, request, "dispatch", evidence);
+          if (scenario !== "inline-interrupted" || !request.staged) return result;
+          appendFileSync(process.env.PROBE_TRACE!, JSON.stringify({ nonce: "fixture-inline-staged" }) + "\n");
+          await delay(4000, undefined, { signal }).catch(() => undefined);
+          return reply("Offline turn interrupted before result delivery.", {}, true);
         },
         notSent() {
           if (!owns(ctx, request)) return;
