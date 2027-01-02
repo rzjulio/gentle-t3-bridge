@@ -4,6 +4,8 @@ use std::{
     process::{Command, ExitCode},
 };
 
+mod lifecycle;
+
 const ROUTES: &str = "GENTLE_T3_ROUTES";
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 
@@ -117,7 +119,11 @@ fn main() -> ExitCode {
         }
     }
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(role), None) = (args.next(), args.next(), args.next()) else {
+    let arguments = (args.next(), args.next(), args.next());
+    if matches!(&arguments, (Some(command), None, None) if command == "advisory-lifecycle") {
+        return lifecycle::run();
+    }
+    let (Some(command), Some(role), None) = arguments else {
         eprintln!("Usage: gentle-t3-bridge resolve ROLE");
         return ExitCode::from(64);
     };

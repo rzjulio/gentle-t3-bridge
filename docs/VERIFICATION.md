@@ -100,6 +100,14 @@ The packaged bridge still exposes manual delegation only. The isolated Pi fixtur
 - The implementation run observed failures for the missing confirmation and guards before implementation, then 80 sandboxed Pi tests passed. The scratch differential against `863936e` passed for existing manual delegation, profile, and receipt behavior, including inherited options omitted, cleared, explicit and unknown. The early full run exposed stale warning assertions; the corrected 80-test suite passed.
 - The parent verified 7 Rust tests, 80 offline Pi tests, 35 distribution tests, the quick installer, the macOS archive checksum, and the extracted package's default-mode control. The 20 independent focused probes passed. Two additional public probes passed for abort with late approval and for a known pending receipt after reload, and the final sandboxed `npm test` suite passed all 82 tests. A profile change also changes the Pi session leaf in the current fixture; the profile case does not isolate those two bindings. No Windows runtime or live T3 verification ran. The native review of `d95e315` was approved and acknowledged.
 
+## Task lifecycle prototype (phase 3)
+
+The Rust reducer classifies normalized evidence without calling any provider, reading a task result, or persisting state. The [wire contract](advisory/03-lifecycle.md#internal-reducer-protocol-t3--t6) is for isolated recorder work. Public Pi notifications do not carry trusted T3 completion metadata to the saved extension, so no production async follow-up or cancel path is enabled.
+
+- RED/GREEN: six public lifecycle CLI tests failed before the command existed and passed after implementation. `cargo test --locked --offline` passed 13 tests. A scratch differential against `1a3a93e` matched stdout, stderr, and exit status on 13 existing resolver and launcher cases. The documented wire example matched. The parent also passed 82 sandboxed Pi tests and 35 distribution tests.
+- Independent CLI verification found that cancellation and lost-status observations could drop the first known child ID. The new public regression failed on a missing child before the fix. It passed after retaining the identity, including rejection of a different child and delivery of the matching result; the full Rust suite passed all 14 tests.
+- Formatting was not checked by `cargo fmt --check`: `rustfmt` is absent from both installed Rust toolchains. No component download was attempted.
+
 ## Installer and model CLI
 
 ### Bundled profile matrix
