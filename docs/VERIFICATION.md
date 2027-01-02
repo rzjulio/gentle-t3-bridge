@@ -137,6 +137,12 @@ A separate 90-sample release-binary reducer run (after 10 warmups) measured 1.31
 
 The scripted workload showed unchanged median turn latency, about 2.7 MiB higher median peak RSS with preview, and about 4.8 ms extra setup at activation. Startup samples cannot show a preview speedup because activation follows startup. The on-mode RSS rose slightly more over the second group; all processes exited cleanly. These short runs do not establish long-session memory bounds, real model latency, or universal compatibility.
 
+## Published v0.1.4
+
+GitHub `main` and annotated `v0.1.4` were pushed atomically at `3998c9f77b595a9d478f20d342767cbb83a1e3b2`. Both platform builds and the publication job succeeded in [the tag workflow](https://github.com/rzjulio/gentle-t3-bridge/actions/runs/53247179492). All six [public release assets](https://github.com/rzjulio/gentle-t3-bridge/releases/tag/v0.1.4) downloaded successfully, and the macOS archive and Windows ZIP matched their published SHA-256 files.
+
+The published macOS script matched the output of `python3 distribution/render-installer.py` recomputed from the verified release archive. `sh install-macos.sh --dry-run --no-theme --root <managed-root> --t3-home <bound-t3-home>` exited 0 and reported `Gentle Shell is already registered`. Local comparisons confirmed the installed binary, extension, routes, active profile and T3 settings did not change. The preflight does not install the new code or validate its live runtime. No uninstall, live provider test of v0.1.4 or upgrade was performed.
+
 ## Installer and model CLI
 
 ### Bundled profile matrix
