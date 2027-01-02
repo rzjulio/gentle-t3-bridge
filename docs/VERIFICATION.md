@@ -75,6 +75,23 @@ In the final scratch thread, the user prompt asked in Spanish for another agent 
 
 The offline suite for this installation initially exposed a test-only macOS file-watch race: the synthetic accepted marker existed but the change notification was missed. The acceptance-marker wait now uses a bounded stat watcher; the extension and launcher behavior do not depend on that test watcher.
 
+## Advisory preview (phase 1)
+
+The normal extension load does not activate preview. The offline fixture alone enables it, through trusted extension code, in disposable Pi RPC sessions. The normal bridge has no preview command or tool. The preview adds one request-local section when the bridge tool and expected host tools are available. It preserves the structured native prompt, leaves forced prompts alone, and rejects bridge delegation before the resolver or T3 is called. No Rust process is added to prompt composition; the existing Rust resolver remains responsible for routing.
+
+```sh
+prefix="$HOME/.local/share/gentle-shell/install-recovery/prefix"
+PI_BIN="$prefix/bin/pi" GENTLE_PACKAGE_DIR="$prefix/lib/node_modules/gentle-pi" \
+GENTLE_T3_BRIDGE_BIN="$PWD/target/debug/gentle-t3-bridge" \
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))(deny network-bind (local ip))' \
+node --test --test-name-pattern='advisory (capture|preview)' test/offline.test.mjs
+```
+
+- Baseline: `cargo test --locked --offline` passed 7 tests, `cargo build --locked --offline` passed, and the 53-test sandboxed `npm test` run passed in 47 seconds.
+- Focused RED/GREEN: one control passed and four cases failed with a missing advisory section before implementation; all five passed afterward. The trace checks both extension load orders, a native child, direct tool rejection with zero host lookups and launches, and profile, tree, retry, compaction, reload, resume and fork behavior. This does not establish real model judgment, a human-only activation path for production, or consultation dispatch.
+- Parent checks: sandboxed `npm test` passed 58 tests; `cargo test --locked --offline` passed 7 and `cargo build --locked --offline` passed. `node --test test/distribution.test.mjs` passed 35 tests, `sh test/quick-install.sh` passed, and `sh distribution/build.sh` produced the macOS arm64 archive. The macOS archive checksum passed, and real Pi loaded the extracted extension in the sandbox: the default-mode control preserved native tools and manual delegation with the archive's Rust binary. No preview fixture shipped in the archive. `node --check test/windows-distribution.test.mjs` passed; Windows execution was not checked.
+- Independent verification found guidance appeared for a manual-only profile and the virtual `parent` profile, despite zero dispatch. The new regression failed with `1 !== 0`. After the Rust route check at preview activation and profile changes, all 6 focused probes passed; the sandboxed `npm test` suite passed 59 tests. The lifecycle probe also reopened the session in a separate Pi process with preview off. A scratch differential against `d58dc46` confirmed identical public stdout, stderr, and exit code for manual profile status, selection, clearing, rejection, and explicit delegation.
+
 ## Installer and model CLI
 
 ### Bundled profile matrix

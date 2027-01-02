@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import {
   configEntry, object, observe, profileEntry, readProfileOverride, readReceipt, readSessionConfig, receiptEntry,
   requestIdPattern, type Receipt, type SessionConfig,
@@ -12,6 +13,9 @@ import {
 const exec = promisify(execFile);
 const capabilities = "mcp__t3-code__orchestrator_capabilities";
 const delegate = "mcp__t3-code__delegate_task";
+const bridgeDelegate = "gentle_t3_delegate";
+const advisorySection = "gentle_t3_advisory";
+const advisoryRole = "external-research";
 const idPattern = /^[A-Za-z0-9_.:/-]{1,200}$/;
 const dynamicParentProfile = "@parent";
 const configuredParentProfile = "@saved-parent";
@@ -99,6 +103,11 @@ function eligible(catalog: ReturnType<typeof payload>, target: Target): boolean 
 }
 
 export default function gentleT3Bridge(pi: ExtensionAPI): void {
+  registerBridge(pi);
+}
+
+// Only trusted extension code gets the preview control; Pi registers no command or tool for it.
+export function registerBridge(pi: ExtensionAPI, withPreview = false) {
   // Deployment comes from the operator's launch environment, not the project or tool input.
   const executable = canonical(process.env.GENTLE_T3_BRIDGE_BIN);
   const launchRoutes = process.env.GENTLE_T3_ROUTES;
@@ -106,6 +115,11 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   const managedRoot = canonical(process.env.GENTLE_T3_MANAGED_ROOT);
   const t3Path = canonical(process.env.T3_PI_MCP_EXTENSION_PATH);
   const sessionGlobalConfigs = new WeakMap<object, SessionConfig>();
+  let previewHeader: object | undefined;
+  let previewProfile: string | undefined;
+  let advisoryStart: { forceSystemPrompt?: string } | undefined;
+  const previewing = (ctx: Pick<ExtensionContext, "sessionManager">) =>
+    previewHeader !== undefined && previewHeader === ctx.sessionManager.getHeader();
 
   function managedInstallRoot(): string | undefined {
     if (managedRoot) return managedRoot;
@@ -275,6 +289,22 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     };
   }
 
+  function refreshPreviewProfile(ctx: Pick<ExtensionContext, "sessionManager">) {
+    previewProfile = undefined;
+    if (!previewing(ctx) || !executable) return;
+    const config = sessionConfig(ctx);
+    if (!config) return;
+    const state = profileState(ctx, config);
+    if (!state || state.dynamicParent) return;
+    // Check the configured role in Rust only on preview activation or profile changes.
+    const selected = state.effective === "default" && config.profile === undefined ? undefined : state.effective;
+    const result = spawnSync(executable, ["resolve", advisoryRole], {
+      env: { GENTLE_T3_ROUTES: config.routes, ...(selected === undefined ? {} : { GENTLE_T3_PROFILE: selected }) },
+      timeout: 2000, stdio: "ignore",
+    });
+    if (result.status === 0) previewProfile = state.effective;
+  }
+
   function publishProfileStatus(
     ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
     state = profileState(ctx),
@@ -321,6 +351,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       dynamicParent: selected === dynamicParentProfile,
     };
     publishProfileStatus(ctx, next);
+    if (previewing(ctx)) refreshPreviewProfile(ctx);
     return {
       content: [{ type: "text" as const, text:
         selected === null
@@ -398,6 +429,52 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   });
   pi.on("session_info_changed", (_event, ctx) => publishProfileStatus(ctx));
   pi.on("session_tree", (_event, ctx) => publishProfileStatus(ctx));
+  if (withPreview) {
+    const resetPreview = () => { previewHeader = previewProfile = advisoryStart = undefined; };
+    pi.on("session_start", resetPreview);
+    pi.on("session_shutdown", resetPreview);
+    pi.on("session_tree", (_event, ctx) => { if (previewing(ctx)) refreshPreviewProfile(ctx); });
+    pi.on("agent_settled", () => { advisoryStart = undefined; });
+    pi.on("before_agent_start", (event, ctx) => {
+      // Read the shared options later, so a subsequent handler can still force its prompt.
+      advisoryStart = previewing(ctx) && event.messageType === "user" ? event.systemPromptOptions : undefined;
+    });
+    pi.on("context_with_system", (event, ctx) => {
+      if (!previewing(ctx) || !advisoryStart || advisoryStart.forceSystemPrompt !== undefined) return;
+      const head = event.messages[0];
+      if (head?.role !== "system" || event.messages.some(message => message.role === "system"
+        && Object.hasOwn(message.sections ?? {}, advisorySection))) return;
+      if (!getCurrentTools(event.messages).some(tool => tool.name === bridgeDelegate)) return;
+      if (!t3Path) return;
+      const hostTools = pi.getAllTools();
+      const active = pi.getActiveTools();
+      if (![capabilities, delegate].every(name => {
+        const matches = hostTools.filter(tool => tool.name === name);
+        const [tool] = matches;
+        return matches.length === 1 && canonical(tool?.sourceInfo?.path) === t3Path
+          && (tool?.exposure === "codemode" || tool?.exposure === "deferred"
+            || (tool?.exposure === "direct" && active.includes(name)));
+      })) return;
+
+      const header = ctx.sessionManager.getHeader();
+      const config = header && sessionGlobalConfigs.get(header);
+      const state = config && profileState(ctx, config);
+      if (!state || state.dynamicParent || state.effective !== previewProfile) return;
+      const preference = state.effective === "economico" ? "Favor one focused question."
+        : state.effective === "moderado" ? "Consider a second opinion on material trade-offs."
+        : state.effective === "ultra" ? "Consider independent contrast when justified."
+        : "Keep any suggestion focused.";
+      const guidance = `${preference} Suggest an optional second opinion to the user only for material uncertainty. `
+        + "Skip routine, redundant or sensitive work and work that needs native delegation, verification, RDD or Judgment Day. "
+        + "Preview only: do not dispatch, attach context or treat any profile or prompt as permission.";
+      // The request-local section is not persisted in prompt history, compactions or forks.
+      const messages = [...event.messages];
+      messages[0] = { ...head, sections: { ...head.sections,
+        [advisorySection]: `<${advisorySection}>\n${guidance}\n</${advisorySection}>`,
+      } };
+      return { messages };
+    });
+  }
 
   pi.registerTool({
     name: "gentle_t3_profile",
@@ -493,7 +570,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
-    name: "gentle_t3_delegate",
+    name: bridgeDelegate,
     label: "Delegate through T3",
     description: "Run a bounded task via an explicitly configured role in T3. Does not intercept Gentle Shell subagents. Use only for authorized delegation.",
     parameters: {
@@ -505,6 +582,7 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
     } as never,
     reachesTools: () => [capabilities, delegate],
     async execute(_id, params, signal, _update, ctx) {
+      if (previewing(ctx)) return failure("Bridge delegation is disabled during advisory preview.");
       const { role, task } = params as { role?: unknown; task?: unknown };
       if (typeof role !== "string" || !idPattern.test(role)
         || typeof task !== "string" || !task.trim() || task.length > 120_000) {
@@ -632,4 +710,12 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
       };
     },
   });
+
+  if (!withPreview) return;
+  return (ctx: Pick<ExtensionContext, "sessionManager" | "isIdle">, enabled: boolean) => {
+    if (enabled && !ctx.isIdle()) return;
+    previewHeader = enabled ? ctx.sessionManager.getHeader() ?? undefined : undefined;
+    advisoryStart = undefined;
+    refreshPreviewProfile(ctx);
+  };
 }

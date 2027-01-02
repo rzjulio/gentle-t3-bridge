@@ -8,13 +8,15 @@ export default function (pi: ExtensionAPI) {
   const schema = { type: "object", additionalProperties: true } as never;
   const record = (data: object) => appendFileSync(process.env.PROBE_TRACE!, JSON.stringify(data) + "\n");
   const installedCodex = process.env.PROBE_HOST_VARIANT === "installed-codex";
+  const delegatedExposure = process.env.PROBE_HOST_VARIANT === "deferred-delegate" ? "deferred"
+    : process.env.PROBE_HOST_VARIANT === "model-only-delegate" ? "model-only" : "direct";
   const response = (text: string, structuredContent: object) => ({
     content: [{ type: "text" as const, text }], details: {}, structuredContent,
   });
   pi.registerTool({
     name: capabilities, label: capabilities, description: "Fixture capability catalog.", parameters: schema,
     async execute(_id, params) {
-      record({ capabilities: (params as { search: string }).search });
+      record({ capabilities: (params as { search?: string }).search ?? null });
       const catalog = {
         inheritedProviderInstanceId: "parent-instance", inheritedModel: "parent-model",
         inheritedOptions: [{ id: "thinking", value: "high" }], features: { appOwnedSubagents: true },
@@ -43,6 +45,7 @@ export default function (pi: ExtensionAPI) {
   });
   if (process.env.PROBE_HOST_VARIANT !== "omit-delegate") pi.registerTool({
     name: delegate, label: delegate, description: "Fixture delegation.", parameters: schema,
+    exposure: delegatedExposure,
     async execute(_id, params, signal) {
       const request = params as { task: string; target: { providerInstanceId: string; model: string; options?: unknown }; clientRequestId: string };
       if (request.target.options !== undefined

@@ -6,6 +6,8 @@
 
 ## Offline first
 
+- [ ] **Rust-first implementation (S9):** Review what remains in TypeScript and why. Compare startup time, per-request latency and peak memory with guidance off and on using the same offline workload. Include Rust process startup and data transfer costs. Repeat the workload to catch crashes or sustained memory growth; record results and investigate regressions.
+
 - [ ] Recheck the exact bridge revision, Pi, Gentle Shell, T3 version or contract revision and platform. Use `docs/VERIFICATION.md` for isolated test prerequisites. Retain the Rust, distribution and Pi suites, including the native non-interception controls.
 - [ ] Test the packaged extension, not just the source entry point. Verify new files are included, existing installations keep routes, and clean removal does not touch host-owned files. Report macOS and Windows separately.
 - [ ] In disposable homes, compare disabled, explicit, proposed and confirmed paths. Remove each required capability in turn. Confirm safe degradation, no unsolicited calls and no loss of native controls.

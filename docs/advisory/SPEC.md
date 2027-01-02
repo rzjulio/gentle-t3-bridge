@@ -18,6 +18,7 @@
 | S6 | Keep uncertain work visible. | Record intent before dispatch. Distinguish unknown launch, pending work, human intervention, cancellation request and terminal outcome. Never relaunch on timeout, disconnect or missing evidence. |
 | S7 | Report evidence, not assumptions. | Show the consulted role, destination, requested and reported model (or unknown), outcome and T3 link when available. A local receipt is not live status. Treat advice as untrusted input. |
 | S8 | Remain removable and compatible. | Use only public Pi and T3 interfaces. Missing capabilities disable the affected feature. Preserve existing profiles, manual routes and native behavior. Verify packaged installation and clean removal. |
+| S9 | Use Rust by default across all five phases for speed, stability and resource efficiency. | Extend the existing Rust core for routing, validation and task state transitions. Keep TypeScript focused on Pi hooks, UI and T3 tool calls. Document exceptions where crossing the process boundary would cost more than it saves. Verify the trade-offs [offline in phase 5](05-validation.md). |
 
 ## Proposed controls
 

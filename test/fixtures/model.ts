@@ -1,8 +1,9 @@
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from "@earendil-works/pi-ai";
 
 export default function (pi: ExtensionAPI) {
+  let retryInjected = false;
   pi.registerProvider("offline-probe", {
     baseUrl: "http://127.0.0.1:1",
     apiKey: "offline-probe",
@@ -14,6 +15,15 @@ export default function (pi: ExtensionAPI) {
     }],
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream();
+      if (process.env.PROBE_CAPTURE_CONTEXT === "1") {
+        appendFileSync(process.env.PROBE_TRACE!, JSON.stringify({ modelContext: {
+          pid: process.pid,
+          prompt: getCurrentSystemPrompt(context.messages),
+          tools: getCurrentTools(context.messages).map(tool => tool.name).sort(),
+          advisorySections: context.messages.filter(message => message.role === "system"
+            && message.sections?.gentle_t3_advisory != null).length,
+        } }) + "\n");
+      }
       const user = context.messages.findLastIndex(message => message.role === "user");
       const content = context.messages[user]?.content;
       const prompt = typeof content === "string" ? content : Array.isArray(content)
@@ -48,6 +58,13 @@ export default function (pi: ExtensionAPI) {
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       };
+      if (prompt === "PROBE_RETRY" && !retryInjected) {
+        retryInjected = true;
+        const error = { ...message, content: [], stopReason: "error" as const, errorMessage: "503 Service Unavailable" };
+        stream.push({ type: "error", reason: "error", error });
+        stream.end();
+        return stream;
+      }
       stream.push({ type: "start", partial: message });
       const block = message.content[0];
       if (block.type === "text") {

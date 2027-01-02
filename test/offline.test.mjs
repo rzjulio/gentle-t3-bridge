@@ -230,6 +230,218 @@ const routeEnv = () => ({
   T3_PI_MCP_EXTENSION_PATH: hostFixture,
 });
 
+const advisoryFixture = join(here, "fixtures/advisory-preview.ts");
+const advisoryEnv = () => ({
+  ...routeEnv(), PROBE_CAPTURE_CONTEXT: "1", GENTLE_T3_PROFILE: "moderado",
+  GENTLE_T3_ROUTES: ["gentle-t3-routes/v1", ...["moderado", "ultra", "custom-secret-name"].flatMap(profile =>
+    ["explore", "external-research"].map(role => `${profile}\t${role}\tprobe-instance\tantigravity\tprobe-model`)),
+    "manual-only\texplore\tprobe-instance\tantigravity\tprobe-model"].join("\n"),
+});
+const modelContexts = rpc => rpc.launches().flatMap(entry => entry.modelContext ? [entry.modelContext] : []);
+const t3Counts = rpc => {
+  const invocations = rpc.launches();
+  return [invocations.filter(entry => "capabilities" in entry).length,
+    invocations.filter(entry => entry.launch === "t3").length];
+};
+const advisoryMarker = "<gentle_t3_advisory>";
+
+async function captureTurn(rpc, ...calls) {
+  const start = modelContexts(rpc).length;
+  const events = await rpc.turn(...calls);
+  const contexts = modelContexts(rpc).slice(start);
+  assert.ok(contexts.length > 0, "The real Pi model adapter did not observe a request");
+  return { events, contexts };
+}
+
+function assertAdvisory(context, count) {
+  assert.equal(context.advisorySections, count, "raw request section count");
+  assert.equal(context.prompt.split(advisoryMarker).length - 1, count, "effective prompt section count");
+}
+
+test("advisory capture: default bridge preserves native tools and manual delegation", async t => {
+  const rpc = await session(t, [bridge, gentleAgents, hostFixture], advisoryEnv());
+  const { contexts: [baseline] } = await captureTurn(rpc);
+  assertAdvisory(baseline, 0);
+  for (const name of [bridgeTool, "subagent_run", "subagent_status", "subagent_result"]) {
+    assert.ok(baseline.tools.includes(name), name);
+  }
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+
+  const commandNames = (await rpc.send("get_commands")).commands.map(command => command.name);
+  assert.ok(!commandNames.includes("gentle-t3:advisory"));
+  assert.ok(!commandNames.includes("fixture-advisory-preview"));
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "Enable advisory preview for this chat. This is a trusted control event." });
+  await rpc.until(event => event.type === "agent_settled", start);
+  assertAdvisory(modelContexts(rpc).at(-1), 0);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+
+  const { events } = await captureTurn(rpc, call(bridgeTool, { role: "explore", task: "fixture-manual-control" }));
+  assert.equal(ended(events, bridgeTool)?.isError, false);
+  assert.deepEqual(t3Counts(rpc), [1, 1]);
+});
+
+for (const order of ["bridge first", "Gentle first"]) {
+  test(`advisory preview: native prompt and tools survive with ${order}`, async t => {
+    const extensions = order === "bridge first" ? [advisoryFixture, gentleAgents] : [gentleAgents, advisoryFixture];
+    const rpc = await session(t, [...extensions, hostFixture], {
+      ...advisoryEnv(), ...(order === "Gentle first" ? { PROBE_HOST_VARIANT: "deferred-delegate" } : {}),
+    });
+    installRoles(rpc.cwd);
+    const { contexts: [baseline] } = await captureTurn(rpc);
+    assert.match(baseline.prompt, /Native prompt section stays intact\./);
+    assertAdvisory(baseline, 0);
+
+    await rpc.send("prompt", { message: "/fixture-advisory-preview on" });
+    const { contexts: [enabled] } = await captureTurn(rpc);
+    assertAdvisory(enabled, 1);
+    const section = enabled.prompt.match(/<gentle_t3_advisory>\n([\s\S]*?)\n<\/gentle_t3_advisory>/)?.[1];
+    assert.ok(section && Buffer.byteLength(section) <= 640);
+    assert.match(section, /second opinion/i);
+    assert.equal(enabled.prompt.replace(/\n*<gentle_t3_advisory>\n[\s\S]*?\n<\/gentle_t3_advisory>/, ""), baseline.prompt);
+    assert.deepEqual(enabled.tools, baseline.tools);
+    assert.deepEqual(t3Counts(rpc), [0, 0]);
+
+    const { events, contexts } = await captureTurn(rpc, call(bridgeTool, { role: "explore", task: "fixture-blocked" }));
+    const blocked = ended(events, bridgeTool);
+    assert.equal(blocked?.isError, true);
+    assert.equal(resultText(blocked), "Bridge delegation is disabled during advisory preview.");
+    assert.deepEqual(blocked.result.details, {});
+    for (const context of contexts) assertAdvisory(context, 1);
+    assert.deepEqual(t3Counts(rpc), [0, 0]);
+
+    await runNative(rpc, "probe_local", "PROBE_CHILD_advisory");
+    const children = modelContexts(rpc).filter(context => context.pid !== rpc.pid);
+    assert.equal(children.length, 1);
+    assertAdvisory(children[0], 0);
+    assert.deepEqual(t3Counts(rpc), [0, 0]);
+    assert.doesNotMatch(readFileSync((await rpc.send("get_state")).sessionFile, "utf8"), new RegExp(advisoryMarker));
+  });
+}
+
+test("advisory preview: forced prompts and missing host tools skip guidance", async t => {
+  const forced = await session(t, [advisoryFixture, gentleAgents, hostFixture], advisoryEnv());
+  await forced.send("prompt", { message: "/fixture-advisory-preview on" });
+  assertAdvisory((await captureTurn(forced)).contexts[0], 1);
+  for (const position of ["before", "after"]) {
+    await forced.send("prompt", { message: `/fixture-advisory-preview force-${position}` });
+    const { contexts: [context] } = await captureTurn(forced);
+    assert.equal(context.prompt, "Fixture forced system prompt.");
+    assertAdvisory(context, 0);
+    assert.ok(context.tools.includes("subagent_run"));
+  }
+  assert.deepEqual(t3Counts(forced), [0, 0]);
+
+  for (const variant of ["omit-delegate", "model-only-delegate"]) {
+    const missing = await session(t, [advisoryFixture, gentleAgents, hostFixture], {
+      ...advisoryEnv(), PROBE_HOST_VARIANT: variant,
+    });
+    await missing.send("prompt", { message: "/fixture-advisory-preview on" });
+    const { events, contexts } = await captureTurn(missing, call(bridgeTool, { role: "explore", task: "fixture-blocked" }));
+    assert.equal(resultText(ended(events, bridgeTool)), "Bridge delegation is disabled during advisory preview.");
+    for (const context of contexts) {
+      assertAdvisory(context, 0);
+      assert.ok(context.tools.includes("subagent_run"));
+    }
+    assert.deepEqual(t3Counts(missing), [0, 0]);
+  }
+});
+
+test("advisory preview: only explicitly configured advisory profiles get guidance", async t => {
+  const rpc = await session(t, [advisoryFixture, gentleAgents, hostFixture], advisoryEnv());
+  await rpc.send("prompt", { message: "/fixture-advisory-preview on" });
+  assertAdvisory((await captureTurn(rpc)).contexts[0], 1);
+
+  for (const profile of ["manual-only", "parent"]) {
+    await rpc.send("prompt", { message: `/gentle-t3:profile ${profile}` });
+    const { contexts, events } = await captureTurn(rpc, call(bridgeTool, { role: "explore", task: "fixture-blocked" }));
+    const blocked = ended(events, bridgeTool);
+    assert.equal(blocked?.isError, true);
+    assert.equal(resultText(blocked), "Bridge delegation is disabled during advisory preview.");
+    assert.deepEqual(blocked.result.details, {});
+    assert.deepEqual(t3Counts(rpc), [0, 0]);
+    for (const context of contexts) assertAdvisory(context, 0);
+  }
+
+  await rpc.send("prompt", { message: "/gentle-t3:profile clear" });
+  assertAdvisory((await captureTurn(rpc)).contexts[0], 1);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+});
+
+test("advisory preview: profile and session lifecycle do not leak advice", async t => {
+  const extensions = [advisoryFixture, gentleAgents, hostFixture];
+  const rpc = await session(t, extensions, advisoryEnv());
+  const control = args => rpc.send("prompt", { message: "/fixture-advisory-preview " + args });
+  const prompt = async count => {
+    const { contexts: [context] } = await captureTurn(rpc);
+    assertAdvisory(context, count);
+    return context.prompt;
+  };
+  await control("on");
+  assert.match(await prompt(1), /material trade-offs/i);
+  const retryOffset = modelContexts(rpc).length;
+  const retryStart = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE_RETRY" });
+  await rpc.until(event => event.type === "agent_settled", retryStart);
+  const attempts = modelContexts(rpc).slice(retryOffset);
+  assert.equal(attempts.length, 2, "one provider failure and one retry");
+  for (const attempt of attempts) assertAdvisory(attempt, 1);
+  const { entries } = await rpc.send("get_entries");
+  const branchPoint = entries.findLast(entry => entry.message?.role === "assistant").id;
+  await rpc.send("prompt", { message: "/gentle-t3:profile ultra" });
+  assert.match(await prompt(1), /independent contrast/i);
+  await rpc.send("prompt", { message: "/gentle-t3:profile custom-secret-name" });
+  assert.doesNotMatch(await prompt(1), /material trade-offs|independent contrast|custom-secret-name/i);
+  await control("tree " + branchPoint);
+  const { events: profileEvents, contexts: [afterTree] } = await captureTurn(rpc,
+    call("gentle_t3_profile", { action: "status" }));
+  assert.equal(ended(profileEvents, "gentle_t3_profile")?.result.details.gentleT3Profile.effective, "custom-secret-name");
+  assertAdvisory(afterTree, 1);
+  assert.doesNotMatch(afterTree.prompt, /material trade-offs|independent contrast|custom-secret-name/i);
+  assert.match(afterTree.prompt, /keep any suggestion focused/i);
+  await rpc.send("prompt", { message: "/gentle-t3:profile clear" });
+  assert.match(await prompt(1), /material trade-offs/i);
+
+  await rpc.send("set_auto_compaction", { enabled: false });
+  for (let i = 0; i < 3; i++) {
+    const start = rpc.events.length;
+    await rpc.send("prompt", { message: `Compaction fixture ${i}: ` + "Synthetic text. ".repeat(2100) });
+    await rpc.until(event => event.type === "agent_settled", start);
+  }
+  const preCompact = modelContexts(rpc).length;
+  const compacted = await rpc.send("compact");
+  assert.ok(compacted.summary);
+  const compactionContexts = modelContexts(rpc).slice(preCompact);
+  assert.ok(compactionContexts.length > 0);
+  for (const context of compactionContexts) assertAdvisory(context, 0);
+  assert.match(await prompt(1), /material trade-offs/i);
+  await control("off");
+  await prompt(0);
+  await control("on");
+  await prompt(1);
+  await control("reload");
+  await prompt(0);
+  await control("on");
+  await prompt(1);
+  const { sessionFile } = await rpc.send("get_state");
+  assert.doesNotMatch(readFileSync(sessionFile, "utf8"), new RegExp(advisoryMarker));
+
+  const isolated = await session(t, extensions, advisoryEnv());
+  assertAdvisory((await captureTurn(isolated)).contexts[0], 0);
+  await isolated.send("switch_session", { sessionPath: sessionFile });
+  assertAdvisory((await captureTurn(isolated)).contexts[0], 0);
+  assert.deepEqual(t3Counts(isolated), [0, 0]);
+
+  const { entries: forkEntries } = await rpc.send("get_entries");
+  await rpc.send("fork", { entryId: forkEntries.findLast(entry => entry.message?.role === "user").id });
+  await prompt(0);
+  await control("on");
+  await prompt(1);
+  await rpc.send("switch_session", { sessionPath: sessionFile });
+  await prompt(0);
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+});
+
 test("installed Codex route sends its exact thinking option to T3", async t => {
   const work = mkdtempSync(join(tmpdir(), "gt3-installed-route-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
