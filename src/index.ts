@@ -113,6 +113,10 @@ type AdvisoryMode = "off" | "manual" | "confirm";
 type OfflineRecorder = Readonly<{
   origin: string; workspace: string; task: string;
   confirm(ctx: ExtensionToolContext, preview: string, signal?: AbortSignal): Promise<boolean>;
+  lifecycle?(ctx: ExtensionToolContext, callId: string, intent: Receipt): {
+    observe(observation: ReturnType<typeof payload>): ReturnType<typeof failure>;
+    notSent(): void;
+  };
 }>;
 type OfflineControls = {
   setControl(setMode: (mode: AdvisoryMode) => void): void;
@@ -613,7 +617,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
 
   async function dispatch(
       params: unknown, signal: AbortSignal | undefined, ctx: ExtensionToolContext,
-      admission: typeof policy, recorder?: OfflineRecorder,
+      admission: typeof policy, callId: string, recorder?: OfflineRecorder,
   ) {
       const { role, task } = params as { role?: unknown; task?: unknown };
       if (typeof role !== "string" || !idPattern.test(role)
@@ -645,10 +649,10 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
       const dispatchTool = recorder ? recorderTool : delegate;
       const callable = (name: string) => trusted(ctx, name, recorder?.origin ?? t3Path, !!recorder);
       const unchanged = () => !signal?.aborted && admission === policy && header === ctx.sessionManager.getHeader();
-      const bindingCurrent = () => {
+      const bindingCurrent = (leaf = branch) => {
         const currentGlobal = readGlobalConfig();
         return unchanged() && ctx.sessionManager.getSessionId() === sessionId
-          && ctx.sessionManager.getLeafId() === branch && offline?.recorder() === recorder
+          && ctx.sessionManager.getLeafId() === leaf && offline?.recorder() === recorder
           && canonical(ctx.cwd) === recorder?.workspace && currentGlobal?.routes === global?.routes
           && currentGlobal?.profile === global?.profile && callable(catalogTool) && callable(dispatchTool);
       };
@@ -721,7 +725,8 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
         const changed = () => failure("Offline consultation changed while waiting; approval was discarded.");
         if (!sessionId || !branch || !bindingCurrent()) return changed();
         const preview = JSON.stringify({ role, driver: target.driver, scope: "exact synthetic text only",
-          workspace: recorder.workspace, access: "offline recorder only; no workspace reads or writes", outbound });
+          workspace: recorder.workspace, access: "offline recorder only; no workspace reads or writes",
+          ...(recorder.lifecycle && { continuation: "offline recorder only; bounded wait, no automatic retry" }), outbound });
         let approved = false;
         try { approved = await recorder.confirm(ctx, preview, signal) === true; } catch { /* No approval. */ }
         if (!approved) return failure("Offline consultation was not approved.");
@@ -751,8 +756,23 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
       // T3 owns authorization, task state, and cancellation. In particular, aborting
       // this nested wait does not establish that a previously accepted child stopped.
       const intentLeaf = recorder ? ctx.sessionManager.getLeafId() : undefined;
+      const completeLifecycle = recorder?.lifecycle?.(ctx, callId, base);
+      if (completeLifecycle) {
+        const ownsIntent = ctx.sessionManager.getHeader() === header
+          && ctx.sessionManager.getBranch().some(entry => entry.id === intentLeaf);
+        if (!ownsIntent || !bindingCurrent(ctx.sessionManager.getLeafId())) {
+          try {
+            if (ownsIntent) {
+              pi.appendEntry(receiptEntry, { ...base, state: "interrupted" });
+              completeLifecycle.notSent();
+            }
+          } catch { /* Do not claim both records were saved when a local write fails. */ }
+          return failure("Offline consultation changed before dispatch; no request was sent.");
+        }
+      }
       const launch = await ctx.executeTool(dispatchTool, { ...outbound, clientRequestId: base.requestId }, { signal })
         .catch(() => undefined);
+      if (completeLifecycle) return completeLifecycle.observe(launch?.isError ? undefined : payload(launch?.result));
       const receipt = observe(base, launch?.isError ? undefined : payload(launch?.result));
 
       let saved = false;
@@ -797,7 +817,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
     } as never,
     reachesTools: () => previewHeader || policy.mode === "off" ? [] : policy.mode === "manual" ? [capabilities, delegate]
       : offline?.recorder() ? [recorderCatalog, recorderTool] : [],
-    async execute(_id, params, signal, _update, ctx) {
+    async execute(callId, params, signal, _update, ctx) {
       if (previewing(ctx)) return failure("Bridge delegation is disabled during advisory preview.");
       const admission = policy;
       if (admission.mode === "off") return failure("Bridge delegation is off for this session.");
@@ -805,7 +825,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
       const busy = () => failure("An offline consultation is in flight or unresolved; no new request was sent.");
       if (admission.mode === "manual") {
         if (offline && object(params)?.role === advisoryRole && unresolved()) return busy();
-        return dispatch(params, signal, ctx, admission);
+        return dispatch(params, signal, ctx, admission, callId);
       }
       const recorder = offline?.recorder();
       if (!recorder || !ctx.hasUI || ctx.mode !== "rpc") return failure(unsupportedConsultation);
@@ -815,7 +835,7 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: 
       }
       if (unresolved()) return busy();
       consultationInFlight = true;
-      try { return await dispatch(params, signal, ctx, admission, recorder); }
+      try { return await dispatch(params, signal, ctx, admission, callId, recorder); }
       finally { consultationInFlight = false; }
     },
   });

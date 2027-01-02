@@ -3,11 +3,14 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { registerBridge } from "../../src/index.ts";
 import { registerHost } from "./t3-host.ts";
+import { registerLifecycle } from "./advisory-lifecycle.ts";
 import { object, profileEntry, readReceipt } from "../../src/receipts.ts";
 
 // Loaded only in the sandboxed Pi fixture; RPC answers here are not human proof.
 export default function (pi: ExtensionAPI) {
   let setMode: ((mode: "off" | "manual" | "confirm") => void) | undefined;
+  const lifecycle = process.env.PROBE_LIFECYCLE
+    ? registerLifecycle(pi, process.env.PROBE_LIFECYCLE, () => setMode?.("off")) : undefined;
   let scenario = process.env.PROBE_CONFIRM_SCENARIO ?? "";
   let approvedOutbound: string | undefined;
   let drifted = false;
@@ -15,6 +18,7 @@ export default function (pi: ExtensionAPI) {
     origin: fileURLToPath(import.meta.url),
     workspace: realpathSync(process.cwd()),
     task: "Compare 2 and 7.\nReturn the larger value.",
+    lifecycle: lifecycle?.lifecycle,
     async confirm(ctx: ExtensionToolContext, preview: string, signal?: AbortSignal) {
       const approved = await ctx.ui.confirm("Approve one offline consultation?", preview, {
         timeout: scenario === "timeout" ? 100 : 4000, signal,
@@ -38,7 +42,7 @@ export default function (pi: ExtensionAPI) {
     const intent = typeof clientRequestId === "string"
       ? object(readReceipt(session.getBranch(), session.getSessionId(), clientRequestId)) : undefined;
     return matches && intent?.state === "dispatching" && intent.source === "offline-recorder";
-  }, () => scenario === "catalog-drift" && drifted ? "deny-cross" : process.env.PROBE_HOST_VARIANT);
+  }, () => scenario === "catalog-drift" && drifted ? "deny-cross" : process.env.PROBE_HOST_VARIANT, lifecycle?.dispatch);
   registerBridge(pi, false, {
     setControl: control => { setMode = control; },
     recorder: () => scenario === "unsupported" ? undefined : scenario === "untrusted" ? untrusted

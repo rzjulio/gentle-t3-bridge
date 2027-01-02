@@ -1,4 +1,5 @@
 import { appendFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { configEntry, profileEntry } from "../../src/receipts.ts";
 
@@ -7,6 +8,7 @@ export default function (pi: ExtensionAPI) { registerHost(pi); }
 export function registerHost(pi: ExtensionAPI,
   recorder?: (request: Record<string, unknown>, ctx: ExtensionToolContext) => boolean,
   variant = () => process.env.PROBE_HOST_VARIANT,
+  recordLifecycle?: ReturnType<typeof lifecycleRecorder>["dispatch"],
 ) {
   const capabilities = recorder ? "fixture_consultation_catalog" : "mcp__t3-code__orchestrator_capabilities";
   const delegate = recorder ? "fixture_consultation_record" : "mcp__t3-code__delegate_task";
@@ -66,6 +68,9 @@ export function registerHost(pi: ExtensionAPI,
       if (recorder) {
         if (!recorder(params as Record<string, unknown>, ctx)) throw new Error("Recorder rejected an unbound request");
         record({ recorder: params });
+        if (recordLifecycle) return response("Synthetic recorder response", {
+          structuredContent: await recordLifecycle(ctx, request.clientRequestId, signal),
+        });
       } else record({ launch: "t3", task: request.task, provider: request.target.providerInstanceId, model: request.target.model,
         ...(installedCodex || variant() === "capture-options" ? { options: request.target.options } : {}),
         ...(request.target.providerInstanceId === "parent-instance" ? { inheritsOptions: request.target.options === undefined } : {}) });
@@ -158,4 +163,71 @@ export function registerHost(pi: ExtensionAPI,
       return { block: true, reason: "fixture host denial" };
     }
   });
+}
+
+export type LifecycleOrigin = readonly [owner: string, session: string, generation: string, request: string];
+type Work = { origin: LifecycleOrigin; task: string; child: string; run: string };
+export type LifecycleEvidence = Work & {
+  event: string; outcome?: "completed" | "cancelled"; result?: string;
+};
+
+// The host owns these IDs and observations. Neither wake text nor a Pi receipt supplies them.
+export function lifecycleRecorder(scenario: string, origin: (ctx: ExtensionToolContext, request: string) => LifecycleOrigin) {
+  const work = new Map<string, Work>();
+  const trace = (data: object) => appendFileSync(process.env.PROBE_TRACE!, JSON.stringify(data) + "\n");
+  const here = (ctx: ExtensionToolContext, request: string, task: string) => {
+    const item = work.get(request);
+    if (item?.task === task && origin(ctx, request).every((value, i) => value === item.origin[i])) return item;
+  };
+  const result = (item: Work, cancelled = false): LifecycleEvidence => ({
+    ...item, event: "inline", outcome: cancelled ? "cancelled" : "completed",
+    result: cancelled ? "" : "Synthetic result: 7 is larger.",
+  });
+  const reference = (item: Work): LifecycleEvidence => ({ ...item, event: "reference", outcome: "completed" });
+  const references = scenario === "reference" || scenario.startsWith("status-");
+  return {
+    async dispatch(ctx: ExtensionToolContext, request: string, signal?: AbortSignal): Promise<LifecycleEvidence> {
+      const item = { origin: origin(ctx, request), task: "fixture-task-" + randomUUID(),
+        child: "fixture-child-" + randomUUID(), run: "fixture-run-" + randomUUID() };
+      if (work.has(request)) throw new Error("Synthetic request already used");
+      work.set(request, item);
+      if (scenario === "dispatch-lost") throw new Error("Synthetic lost dispatch reply");
+      if (scenario === "wait-aborted") {
+        trace({ nonce: "fixture-lifecycle-accepted" });
+        if (signal && !signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      if (scenario === "inline") return result(item);
+      if (references) return reference(item);
+      return { ...item, event: ["question", "approval"].includes(scenario) ? "human-action" : "pending" };
+    },
+    wake(ctx: ExtensionToolContext, request: string, task: string): LifecycleEvidence | undefined {
+      const item = here(ctx, request, task);
+      if (!item) return;
+      if (references) return reference(item);
+      if (scenario === "wrong-owner") {
+        const [, session, generation, requestId] = item.origin;
+        return result({ ...item, origin: ["different-owner", session, generation, requestId] });
+      }
+      if (scenario === "wrong-child") return result({ ...item, child: item.child.slice(1) });
+      if (scenario === "cancel-race") return { ...item, event: "cancel-refused" };
+      return result(item, scenario === "cancel-terminal");
+    },
+    status(ctx: ExtensionToolContext, request: string, task: string): LifecycleEvidence | undefined {
+      const item = here(ctx, request, task);
+      if (!item) return;
+      trace({ lifecycle: "status", task });
+      if (scenario === "status-lost") return;
+      return result(item, scenario === "status-drift");
+    },
+    cancel(ctx: ExtensionToolContext, request: string, task: string): LifecycleEvidence[] {
+      const item = here(ctx, request, task);
+      if (!item) return [];
+      trace({ lifecycle: "cancel", task });
+      const requested = { ...item, event: "cancel-requested" };
+      if (scenario === "cancel-refused") return [requested, { ...item, event: "cancel-refused" }];
+      if (scenario === "cancel-lost") return [requested, { ...item, event: "cancel-unknown" }];
+      if (scenario === "cancel-race" || scenario === "cancel-terminal") return [requested, result(item, scenario === "cancel-terminal")];
+      return [requested];
+    },
+  };
 }

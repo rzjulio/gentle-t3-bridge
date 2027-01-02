@@ -267,6 +267,191 @@ async function setAdvisoryMode(rpc, mode) {
   await rpc.send("prompt", { message: `/fixture-advisory-confirmation ${mode}` });
 }
 
+const lifecycleTool = "fixture_consultation_lifecycle";
+const lifecycleAction = (action, requestId, taskId) => call(lifecycleTool, { action, requestId, ...(taskId && { taskId }) });
+const lifecycleAdvice = "Synthetic result: 7 is larger.";
+async function lifecycleCall(rpc, action, requestId, taskId) {
+  return ended(await rpc.turn(lifecycleAction(action, requestId, taskId)), lifecycleTool);
+}
+async function lifecycleSession(t, scenario) {
+  const rpc = await session(t, [confirmationFixture], { ...advisoryEnv(), PROBE_LIFECYCLE: scenario });
+  await setAdvisoryMode(rpc, "confirm");
+  return rpc;
+}
+async function lifecycleLaunch(rpc) {
+  const result = ended(await rpc.turn(consultation), bridgeTool);
+  const [{ requestId }] = await dispatchEntries(rpc);
+  const receipt = (await lifecycleCall(rpc, "receipt", requestId))?.result.details.lifecycle;
+  assert.ok(receipt, "the public offline receipt is missing");
+  return { result, requestId, receipt, taskId: receipt.taskId };
+}
+const lifecycleTrace = rpc => rpc.launches().filter(entry => entry.lifecycle).map(entry => entry.lifecycle);
+
+test("advisory lifecycle: revocation during staging prevents dispatch", async t => {
+  const rpc = await lifecycleSession(t, "disarm-before-send");
+  const result = ended(await rpc.turn(consultation), bridgeTool);
+  assert.deepEqual(recorderLaunches(rpc), []);
+  assert.equal(result?.isError, true);
+  assert.equal(resultText(result), "Offline consultation changed before dispatch; no request was sent.");
+  assert.deepEqual(t3Counts(rpc), [0, 0]);
+  assert.deepEqual(lifecycleTrace(rpc), []);
+  const receipts = await dispatchEntries(rpc);
+  assert.deepEqual(receipts.map(receipt => receipt.state), ["dispatching", "interrupted"]);
+  assert.equal(receipts[0].requestId, receipts[1].requestId);
+  const saved = await lifecycleCall(rpc, "receipt", receipts[1].requestId);
+  assert.equal(saved?.isError, false);
+  assert.equal(resultText(saved), "Saved offline lifecycle receipt (not live task state).");
+  assert.equal(saved.result.details.lifecycle.phase, "interrupted");
+  assert.equal(saved.result.details.lifecycle.taskId, undefined);
+  assert.deepEqual(recorderLaunches(rpc), []);
+});
+
+for (const [scenario, reads] of [["inline", []], ["reference", ["status"]]]) {
+  test(`advisory lifecycle: ${scenario} presents once without a redundant status read`, async t => {
+    const rpc = await lifecycleSession(t, scenario);
+    const { result, requestId, receipt, taskId } = await lifecycleLaunch(rpc);
+    assert.equal(rpc.confirmations().length, 1);
+    const preview = JSON.parse(rpc.confirmations()[0].message);
+    assert.equal(preview.continuation, "offline recorder only; bounded wait, no automatic retry");
+    assert.deepEqual(preview.outbound, {
+      task: syntheticTask, target: { providerInstanceId: "probe-instance", model: "probe-model", options: {} },
+      mode: "wait", timeoutMs: 40000,
+    });
+    assert.match(resultText(result), /Untrusted offline/);
+    assert.ok(resultText(result).includes(lifecycleAdvice));
+    assert.equal(result.isError, false);
+    assert.equal(receipt.phase, "delivered");
+    assert.equal(receipt.outcome, "completed");
+    assert.equal(receipt.executedModel, "unknown");
+    assert.equal(receipt.link, "t3://fixture-child");
+    const duplicate = await lifecycleCall(rpc, "wake", requestId, taskId);
+    assert.match(resultText(duplicate), /already-delivered/);
+    assert.ok(!resultText(duplicate).includes(lifecycleAdvice));
+    assert.deepEqual(lifecycleTrace(rpc), reads);
+    assert.equal(recorderLaunches(rpc).length, 1);
+    assert.ok(!(await rpc.send("get_entries")).entries.some(entry => entry.type === "custom"
+      && entry.customType === "gentle-t3-advisory-lifecycle/v1" && JSON.stringify(entry.data).includes(lifecycleAdvice)));
+  });
+}
+
+for (const scenario of ["status-lost", "status-drift"]) {
+  test(`advisory lifecycle: ${scenario} retains the reference without retry or redispatch`, async t => {
+    const rpc = await lifecycleSession(t, scenario);
+    const { result, requestId, receipt, taskId } = await lifecycleLaunch(rpc);
+    assert.equal(result.isError, true);
+    assert.match(resultText(result), /unresolved/);
+    assert.ok(!resultText(result).includes(lifecycleAdvice));
+    assert.equal(receipt.phase, "reference");
+    assert.match(resultText(await lifecycleCall(rpc, "wake", requestId, taskId)), /reference-pending/);
+    assert.match(resultText(ended(await rpc.turn(consultation), bridgeTool)), /no new request/);
+    assert.deepEqual(lifecycleTrace(rpc), ["status"]);
+    assert.equal(recorderLaunches(rpc).length, 1);
+  });
+}
+
+for (const [scenario, phase] of [["dispatch-lost", "unknown"], ["wait-expired", "pending"],
+  ["descendants", "pending"], ["question", "human-action"], ["approval", "human-action"]]) {
+  test(`advisory lifecycle: ${scenario} leaves visible uncertainty without fallback`, async t => {
+    const rpc = await lifecycleSession(t, scenario);
+    const { result, requestId, receipt, taskId } = await lifecycleLaunch(rpc);
+    assert.equal(receipt.phase, phase);
+    assert.equal(typeof taskId, phase === "unknown" ? "undefined" : "string");
+    assert.match(resultText(result), phase === "human-action" ? /Resolve the pending question or approval in T3/ : /no automatic retry/);
+    assert.ok(!resultText(result).includes(lifecycleAdvice));
+    if (phase === "unknown") {
+      await rpc.send("prompt", { message: "/fixture-consultation-tree reload" });
+      await setAdvisoryMode(rpc, "confirm");
+      assert.equal((await lifecycleCall(rpc, "receipt", requestId)).result.details.lifecycle.phase, "unknown");
+    }
+    assert.match(resultText(ended(await rpc.turn(consultation), bridgeTool)), /no new request/);
+    assert.deepEqual(lifecycleTrace(rpc), []);
+    assert.equal(recorderLaunches(rpc).length, 1);
+    assert.deepEqual(t3Counts(rpc), [0, 0]);
+  });
+}
+
+test("advisory lifecycle: aborted bounded wait does not cancel known work", async t => {
+  const rpc = await lifecycleSession(t, "wait-aborted");
+  const start = rpc.events.length;
+  await rpc.send("prompt", { message: "PROBE " + JSON.stringify([consultation]) });
+  await rpc.waitForLaunch("fixture-lifecycle-accepted");
+  await rpc.send("abort");
+  await rpc.until(event => event.type === "agent_settled", start);
+  const [{ requestId }] = await dispatchEntries(rpc);
+  const result = await lifecycleCall(rpc, "receipt", requestId);
+  assert.equal(result.result.details.lifecycle.phase, "pending");
+  assert.ok(result.result.details.lifecycle.taskId);
+  assert.deepEqual(lifecycleTrace(rpc), []);
+  assert.equal(recorderLaunches(rpc).length, 1);
+});
+
+for (const scenario of ["wrong-owner", "wrong-child"]) {
+  test(`advisory lifecycle: ${scenario} is rejected without delivery`, async t => {
+    const rpc = await lifecycleSession(t, scenario);
+    const { requestId, taskId } = await lifecycleLaunch(rpc);
+    for (const id of [taskId.slice(1), taskId]) {
+      const result = await lifecycleCall(rpc, "wake", requestId, id);
+      assert.equal(result.isError, true);
+      assert.match(resultText(result), /unresolved/);
+      assert.ok(!resultText(result).includes(lifecycleAdvice));
+    }
+    assert.equal((await lifecycleCall(rpc, "receipt", requestId)).result.details.lifecycle.phase, "pending");
+    assert.deepEqual(lifecycleTrace(rpc), []);
+    await rpc.send("prompt", { message: "/fixture-consultation-tree reload" });
+    const copied = await lifecycleCall(rpc, "wake", requestId, taskId);
+    assert.match(resultText(copied), /unresolved/);
+    assert.deepEqual(lifecycleTrace(rpc), []);
+    assert.equal(recorderLaunches(rpc).length, 1);
+  });
+}
+
+test("advisory lifecycle: a fork and an exact session copy confer no recorder authority", async t => {
+  const original = await lifecycleSession(t, "wait-expired");
+  const { requestId, taskId } = await lifecycleLaunch(original);
+  const { sessionFile } = await original.send("get_state");
+  const clone = await lifecycleSession(t, "wait-expired");
+  const copy = join(clone.cwd, "copied.jsonl");
+  copyFileSync(sessionFile, copy);
+  await clone.send("switch_session", { sessionPath: copy });
+  assert.equal((await lifecycleCall(clone, "receipt", requestId)).result.details.lifecycle.phase, "pending");
+  assert.match(resultText(await lifecycleCall(clone, "wake", requestId, taskId)), /unresolved/);
+  const { entries } = await original.send("get_entries");
+  await original.send("fork", { entryId: entries.findLast(entry => entry.message?.role === "user").id });
+  assert.match(resultText(await lifecycleCall(original, "receipt", requestId)), /unresolved/);
+  assert.match(resultText(await lifecycleCall(original, "wake", requestId, taskId)), /unresolved/);
+  assert.deepEqual(lifecycleTrace(clone), []);
+  assert.deepEqual(lifecycleTrace(original), []);
+  assert.equal(recorderLaunches(clone).length, 0);
+  assert.equal(recorderLaunches(original).length, 1);
+});
+
+for (const [scenario, cancel] of [["cancel-refused", "refused"], ["cancel-lost", "unknown"],
+  ["cancel-requested", "requested"], ["cancel-race", "none"], ["cancel-terminal", "none"]]) {
+  test(`advisory lifecycle: ${scenario} requires separate approval and reports evidence`, async t => {
+    const rpc = await lifecycleSession(t, scenario);
+    const { requestId, taskId } = await lifecycleLaunch(rpc);
+    rpc.answers.push(false);
+    assert.match(resultText(await lifecycleCall(rpc, "cancel", requestId, taskId)), /not approved/);
+    assert.deepEqual(lifecycleTrace(rpc), []);
+    const result = await lifecycleCall(rpc, "cancel", requestId, taskId);
+    assert.equal(rpc.confirmations().length, 3);
+    assert.match(rpc.confirmations()[2].message, new RegExp(taskId));
+    const receipt = (await lifecycleCall(rpc, "receipt", requestId)).result.details.lifecycle;
+    assert.equal(receipt.cancel, cancel);
+    assert.equal(receipt.phase, cancel === "none" ? "delivered" : "pending");
+    assert.equal(receipt.outcome, scenario === "cancel-race" ? "completed" : scenario === "cancel-terminal" ? "cancelled" : undefined);
+    assert.equal(resultText(result).includes(lifecycleAdvice), scenario === "cancel-race");
+    const later = await lifecycleCall(rpc, "wake", requestId, taskId);
+    assert.equal(resultText(later).includes(lifecycleAdvice), cancel !== "none");
+    if (scenario === "cancel-race") assert.match(resultText(later), /terminal-retained/);
+    const retained = (await lifecycleCall(rpc, "receipt", requestId)).result.details.lifecycle;
+    assert.equal(retained.cancel, "none");
+    assert.equal(retained.outcome, scenario === "cancel-terminal" ? "cancelled" : "completed");
+    assert.deepEqual(lifecycleTrace(rpc), ["cancel"]);
+    assert.equal(recorderLaunches(rpc).length, 1);
+  });
+}
+
 for (const mode of ["off", "unsupported"]) {
   test(`advisory confirmation: ${mode} rejects before lookup without affecting native delegation`, async t => {
     const rpc = await session(t, [gentleAgents, confirmationFixture, hostFixture], advisoryEnv());
