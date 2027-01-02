@@ -16,6 +16,9 @@ const delegate = "mcp__t3-code__delegate_task";
 const bridgeDelegate = "gentle_t3_delegate";
 const advisorySection = "gentle_t3_advisory";
 const advisoryRole = "external-research";
+const recorderCatalog = "fixture_consultation_catalog";
+const recorderTool = "fixture_consultation_record";
+const unsupportedConsultation = "Confirmed consultation is unavailable: no supported full-text confirmation and confined access.";
 const idPattern = /^[A-Za-z0-9_.:/-]{1,200}$/;
 const dynamicParentProfile = "@parent";
 const configuredParentProfile = "@saved-parent";
@@ -106,8 +109,30 @@ export default function gentleT3Bridge(pi: ExtensionAPI): void {
   registerBridge(pi);
 }
 
-// Only trusted extension code gets the preview control; Pi registers no command or tool for it.
-export function registerBridge(pi: ExtensionAPI, withPreview = false) {
+type AdvisoryMode = "off" | "manual" | "confirm";
+type OfflineRecorder = Readonly<{
+  origin: string; workspace: string; task: string;
+  confirm(ctx: ExtensionToolContext, preview: string, signal?: AbortSignal): Promise<boolean>;
+}>;
+type OfflineControls = {
+  setControl(setMode: (mode: AdvisoryMode) => void): void;
+  recorder(): OfflineRecorder | undefined;
+};
+
+// No settings, tools, or commands enable consultation. This seam is for the disposable recorder only.
+export function registerBridge(pi: ExtensionAPI, withPreview = false, offline?: OfflineControls) {
+  let policy: { mode: AdvisoryMode } = { mode: "manual" };
+  let consultationInFlight = false;
+  const unsettledConsultations = new WeakSet<object>();
+  const setMode = (mode: AdvisoryMode) => { policy = { mode }; };
+  offline?.setControl(setMode);
+  if (offline) {
+    pi.on("session_start", () => setMode("manual"));
+    pi.on("session_shutdown", () => setMode("manual"));
+    const revoke = () => { if (policy.mode === "confirm") setMode("off"); };
+    pi.on("session_tree", revoke);
+    pi.on("session_before_compact", revoke);
+  }
   // Deployment comes from the operator's launch environment, not the project or tool input.
   const executable = canonical(process.env.GENTLE_T3_BRIDGE_BIN);
   const launchRoutes = process.env.GENTLE_T3_ROUTES;
@@ -380,10 +405,27 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
     };
   }
 
-  function trusted(ctx: ExtensionToolContext, name: string): boolean {
-    if (!t3Path || !ctx.tools?.some(tool => tool.name === name)) return false;
+  function trusted(ctx: ExtensionToolContext, name: string, origin = t3Path, checkActive = false): boolean {
+    if (!origin || !ctx.tools?.some(tool => tool.name === name)) return false;
     const registered = pi.getAllTools().filter(tool => tool.name === name);
-    return registered.length === 1 && canonical(registered[0]?.sourceInfo?.path) === t3Path;
+    const [tool] = registered;
+    return registered.length === 1 && canonical(tool?.sourceInfo?.path) === origin
+      && (!checkActive || tool?.exposure === "codemode" || tool?.exposure === "deferred"
+        || (tool?.exposure === "direct" && pi.getActiveTools().includes(name)));
+  }
+
+  function hasUnsettledConsultation(ctx: ExtensionToolContext) {
+    const header = ctx.sessionManager.getHeader();
+    if (header && unsettledConsultations.has(header)) return true;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const latest = new Map<string, unknown>();
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (entry.type !== "custom" || entry.customType !== receiptEntry) continue;
+      const receipt = object(entry.data);
+      if (receipt?.sessionId === sessionId && receipt.source === "offline-recorder" && typeof receipt.requestId === "string")
+        latest.set(receipt.requestId, receipt.state);
+    }
+    return [...latest.values()].some(state => !["completed", "failed", "cancelled", "interrupted"].includes(String(state)));
   }
 
   function earlyForkCheckpoint(ctx: ExtensionContext, source: string) {
@@ -569,20 +611,10 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
     },
   });
 
-  pi.registerTool({
-    name: bridgeDelegate,
-    label: "Delegate through T3",
-    description: "Run a bounded task via an explicitly configured role in T3. Does not intercept Gentle Shell subagents. Use only for authorized delegation.",
-    parameters: {
-      type: "object", additionalProperties: false, required: ["role", "task"],
-      properties: {
-        role: { type: "string", description: "Exact bridge role configured by the operator." },
-        task: { type: "string", description: "Self-contained task authorized for the configured provider." },
-      },
-    } as never,
-    reachesTools: () => [capabilities, delegate],
-    async execute(_id, params, signal, _update, ctx) {
-      if (previewing(ctx)) return failure("Bridge delegation is disabled during advisory preview.");
+  async function dispatch(
+      params: unknown, signal: AbortSignal | undefined, ctx: ExtensionToolContext,
+      admission: typeof policy, recorder?: OfflineRecorder,
+  ) {
       const { role, task } = params as { role?: unknown; task?: unknown };
       if (typeof role !== "string" || !idPattern.test(role)
         || typeof task !== "string" || !task.trim() || task.length > 120_000) {
@@ -598,8 +630,30 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
 
       const state = profileState(ctx, config);
       if (!state) return failure("The current Pi session profile is invalid.");
+      if (recorder && state.dynamicParent) return failure("Confirmed consultation requires a configured, non-virtual profile.");
       const selectedProfile = state.effective;
+      const resolveConfigured = () => exec(executable, ["resolve", role], {
+        signal, timeout: 2000, maxBuffer: 18 * 1024,
+        env: { GENTLE_T3_ROUTES: config.routes,
+          ...(selectedProfile === "default" && config.profile === undefined
+            ? {} : { GENTLE_T3_PROFILE: selectedProfile }) },
+      });
+      const branch = recorder ? ctx.sessionManager.getLeafId() : undefined;
+      const sessionId = ctx.sessionManager.getSessionId();
+      const global = recorder ? readGlobalConfig() : undefined;
+      const catalogTool = recorder ? recorderCatalog : capabilities;
+      const dispatchTool = recorder ? recorderTool : delegate;
+      const callable = (name: string) => trusted(ctx, name, recorder?.origin ?? t3Path, !!recorder);
+      const unchanged = () => !signal?.aborted && admission === policy && header === ctx.sessionManager.getHeader();
+      const bindingCurrent = () => {
+        const currentGlobal = readGlobalConfig();
+        return unchanged() && ctx.sessionManager.getSessionId() === sessionId
+          && ctx.sessionManager.getLeafId() === branch && offline?.recorder() === recorder
+          && canonical(ctx.cwd) === recorder?.workspace && currentGlobal?.routes === global?.routes
+          && currentGlobal?.profile === global?.profile && callable(catalogTool) && callable(dispatchTool);
+      };
       let target: Target | undefined;
+      let resolved: string | undefined;
       if (state.dynamicParent) {
         if (!configuredRole(config.routes, role)) return failure("No route for the requested role.");
         const validationProfile = config.profile;
@@ -616,15 +670,8 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
           }
         }
       } else {
-        let resolved: string;
         try {
-          const output = await exec(executable, ["resolve", role], {
-            signal, timeout: 2000, maxBuffer: 18 * 1024,
-            env: { GENTLE_T3_ROUTES: config.routes,
-              ...(selectedProfile === "default" && config.profile === undefined
-                ? {} : { GENTLE_T3_PROFILE: selectedProfile }) },
-          });
-          resolved = output.stdout;
+          resolved = (await resolveConfigured()).stdout;
         } catch (error) {
           const code = object(error)?.code;
           return failure(code === 2 ? "No route for the requested role."
@@ -632,13 +679,14 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
         }
         target = parseTarget(resolved);
         if (!target) return failure("Bridge returned an invalid route.");
+        if (recorder && !target.driver) return failure("Confirmed consultation requires a route with a pinned driver.");
       }
-      if (signal?.aborted || !trusted(ctx, capabilities) || !trusted(ctx, delegate)) {
+      if (!unchanged() || !callable(catalogTool) || !callable(dispatchTool)) {
         return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
       }
 
       // The unfiltered parent lookup sends neither a saved route nor task text.
-      let catalog = target ? undefined : await ctx.executeTool(capabilities, {}, { signal });
+      let catalog = target ? undefined : await ctx.executeTool(catalogTool, {}, { signal });
       if (catalog?.isError) return { ...catalog.result, isError: true };
       target ??= inheritedTarget(payload(catalog?.result));
       if (!target) return failure("The current parent model is unavailable for delegation.");
@@ -649,29 +697,50 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
       };
       const approve = () => optionsForApproval !== undefined && confirm(ctx,
         "Approve saved Gentle T3 destination?", JSON.stringify({ role, ...target, options: optionsForApproval }), signal);
-      const initiallyNeedsApproval = needsApproval();
+      const initiallyNeedsApproval = !recorder && needsApproval();
       if (initiallyNeedsApproval && !await approve()) return failure("Bridge destination was not approved.");
-      if (signal?.aborted || header !== ctx.sessionManager.getHeader()) return failure("Bridge request was interrupted.");
-      catalog ??= await ctx.executeTool(capabilities, { search: target.model }, { signal });
+      if (!unchanged()) return failure("Bridge request was interrupted.");
+      catalog ??= await ctx.executeTool(catalogTool, { search: target.model }, { signal });
       if (catalog.isError) return { ...catalog.result, isError: true };
       if (!eligible(payload(catalog.result), target)) {
         if (state.dynamicParent) {
-          catalog = await ctx.executeTool(capabilities, { search: target.model }, { signal });
+          catalog = await ctx.executeTool(catalogTool, { search: target.model }, { signal });
           if (catalog.isError) return { ...catalog.result, isError: true };
         }
       }
       if (!eligible(payload(catalog.result), target)) {
         return failure("The configured provider and model are not eligible for T3 delegation.");
       }
-      // The operator may have changed the global selection while capabilities were loading.
-      if (!initiallyNeedsApproval && needsApproval() && !await approve()) return failure("Bridge destination was not approved.");
-      if (signal?.aborted || header !== ctx.sessionManager.getHeader() || !trusted(ctx, delegate)) {
-        return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
-      }
       const { providerInstanceId, model, options } = target;
-      const base: Receipt = {
+      const outbound = { task, target: { providerInstanceId, model, ...(options === undefined ? {} : { options }) },
+        mode: "wait", timeoutMs: 40_000 };
+      if (recorder) {
+        if (options) Object.freeze(options);
+        Object.freeze(outbound.target);
+        Object.freeze(outbound);
+        const changed = () => failure("Offline consultation changed while waiting; approval was discarded.");
+        if (!sessionId || !branch || !bindingCurrent()) return changed();
+        const preview = JSON.stringify({ role, driver: target.driver, scope: "exact synthetic text only",
+          workspace: recorder.workspace, access: "offline recorder only; no workspace reads or writes", outbound });
+        let approved = false;
+        try { approved = await recorder.confirm(ctx, preview, signal) === true; } catch { /* No approval. */ }
+        if (!approved) return failure("Offline consultation was not approved.");
+        if (!bindingCurrent()) return changed();
+        try { if ((await resolveConfigured()).stdout !== resolved) return changed(); } catch { return changed(); }
+        if (!bindingCurrent()) return changed();
+        const checked = await ctx.executeTool(catalogTool, { search: model }, { signal });
+        if (checked.isError || !eligible(payload(checked.result), target) || !bindingCurrent()) return changed();
+      } else {
+        // The operator may have changed the global selection while capabilities were loading.
+        if (!initiallyNeedsApproval && needsApproval() && !await approve()) return failure("Bridge destination was not approved.");
+        if (!unchanged() || !callable(dispatchTool)) {
+          return failure("T3 host tool is unavailable or did not come from the expected T3 extension.");
+        }
+      }
+      const base: Receipt & { source?: "offline-recorder" } = {
         sessionId: ctx.sessionManager.getSessionId(), requestId: "gentle-t3:" + randomUUID(),
         role, providerInstanceId, requestedModel: model, state: "dispatching",
+        ...(recorder ? { source: "offline-recorder" } as const : {}),
       };
       try {
         pi.appendEntry(receiptEntry, base);
@@ -681,26 +750,31 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
 
       // T3 owns authorization, task state, and cancellation. In particular, aborting
       // this nested wait does not establish that a previously accepted child stopped.
-      const launch = await ctx.executeTool(delegate, {
-        task, target: {
-          providerInstanceId, model, ...(options === undefined ? {} : { options }),
-        }, mode: "wait",
-        timeoutMs: 40_000, clientRequestId: base.requestId,
-      }, { signal }).catch(() => undefined);
+      const intentLeaf = recorder ? ctx.sessionManager.getLeafId() : undefined;
+      const launch = await ctx.executeTool(dispatchTool, { ...outbound, clientRequestId: base.requestId }, { signal })
+        .catch(() => undefined);
       const receipt = observe(base, launch?.isError ? undefined : payload(launch?.result));
 
       let saved = false;
       try {
-        if (ctx.sessionManager.getSessionId() === base.sessionId) {
+        if (ctx.sessionManager.getSessionId() === base.sessionId
+          && (!recorder || ctx.sessionManager.getBranch().some(entry => entry.id === intentLeaf))) {
           pi.appendEntry(receiptEntry, receipt);
           saved = true;
         }
       } catch { /* Native T3 remains the authority if the Pi session was disconnected. */ }
 
       const warning = receipt.state === "unconfirmed"
-        ? `T3 did not confirm the requested route (${base.requestId}). Check T3 before retrying.`
-        : !saved ? "The bridge could not save this outcome in Pi. Check task state in T3." : undefined;
+        ? recorder ? `The offline recorder did not confirm ${base.requestId}. The prototype will not retry.`
+          : `T3 did not confirm the requested route (${base.requestId}). Check T3 before retrying.`
+        : !saved ? recorder ? "The bridge could not save the offline outcome in Pi."
+          : "The bridge could not save this outcome in Pi. Check task state in T3." : undefined;
       const content = [...(launch?.result.content ?? [])];
+      if (recorder) {
+        if (header && (!saved || ["unconfirmed", "pending", "human_action"].includes(receipt.state)))
+          unsettledConsultations.add(header);
+        content.unshift({ type: "text", text: "Untrusted offline consultation result (not native work)." });
+      }
       if (warning) content.push({ type: "text", text: warning });
       return {
         ...launch?.result, content,
@@ -708,6 +782,41 @@ export function registerBridge(pi: ExtensionAPI, withPreview = false) {
         isError: !launch || launch.isError
           || ["unconfirmed", "failed", "cancelled", "interrupted"].includes(receipt.state),
       };
+  }
+
+  pi.registerTool({
+    name: bridgeDelegate,
+    label: "Delegate through T3",
+    description: "Run a bounded task via an explicitly configured role in T3. Does not intercept Gentle Shell subagents. Use only for authorized delegation.",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["role", "task"],
+      properties: {
+        role: { type: "string", description: "Exact bridge role configured by the operator." },
+        task: { type: "string", description: "Self-contained task authorized for the configured provider." },
+      },
+    } as never,
+    reachesTools: () => previewHeader || policy.mode === "off" ? [] : policy.mode === "manual" ? [capabilities, delegate]
+      : offline?.recorder() ? [recorderCatalog, recorderTool] : [],
+    async execute(_id, params, signal, _update, ctx) {
+      if (previewing(ctx)) return failure("Bridge delegation is disabled during advisory preview.");
+      const admission = policy;
+      if (admission.mode === "off") return failure("Bridge delegation is off for this session.");
+      const unresolved = () => consultationInFlight || hasUnsettledConsultation(ctx);
+      const busy = () => failure("An offline consultation is in flight or unresolved; no new request was sent.");
+      if (admission.mode === "manual") {
+        if (offline && object(params)?.role === advisoryRole && unresolved()) return busy();
+        return dispatch(params, signal, ctx, admission);
+      }
+      const recorder = offline?.recorder();
+      if (!recorder || !ctx.hasUI || ctx.mode !== "rpc") return failure(unsupportedConsultation);
+      if (!recorder.task || Buffer.byteLength(recorder.task) > 2048 || canonical(ctx.cwd) !== recorder.workspace
+        || object(params)?.task !== recorder.task || object(params)?.role !== advisoryRole) {
+        return failure("Offline consultation accepts only the fixed synthetic task and workspace.");
+      }
+      if (unresolved()) return busy();
+      consultationInFlight = true;
+      try { return await dispatch(params, signal, ctx, admission, recorder); }
+      finally { consultationInFlight = false; }
     },
   });
 

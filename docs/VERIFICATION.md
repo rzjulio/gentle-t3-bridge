@@ -93,6 +93,13 @@ node --test --test-name-pattern='advisory (capture|preview)' test/offline.test.m
 - Independent verification found guidance appeared for a manual-only profile and the virtual `parent` profile, despite zero dispatch. The new regression failed with `1 !== 0`. After the Rust route check at preview activation and profile changes, all 6 focused probes passed; the sandboxed `npm test` suite passed 59 tests. The lifecycle probe also reopened the session in a separate Pi process with preview off. A scratch differential against `d58dc46` confirmed identical public stdout, stderr, and exit code for manual profile status, selection, clearing, rejection, and explicit delegation.
 - Native review R3-001 found a silent rejection when preview activation was requested while Pi was busy. The first standalone model fixture timed out on abort; a cancellable native worker reproduced the missing RPC error reliably. The test then passed with an explicit error and preview still off, and the sandboxed `npm test` suite passed all 60 tests. The targeted validator approved the correction in `77b9b62`; the native acknowledgement closed the review. No real T3 child was tested in this phase.
 
+## Confirmed consultation prototype (phase 2)
+
+The packaged bridge still exposes manual delegation only. The isolated Pi fixture sends a fixed synthetic question to a recording tool, not to a T3 delegate. It checks the exact text and destination shown for confirmation, including the options, before accepting one dispatch with a recorded intent. The recorder produces simulated outcomes; no real T3 child, human identity, or workspace isolation is established. [Production remains gated](advisory/02-confirmation.md#current-host-boundary).
+
+- The implementation run observed failures for the missing confirmation and guards before implementation, then 80 sandboxed Pi tests passed. The scratch differential against `863936e` passed for existing manual delegation, profile, and receipt behavior, including inherited options omitted, cleared, explicit and unknown. The early full run exposed stale warning assertions; the corrected 80-test suite passed.
+- The parent verified 7 Rust tests, 80 offline Pi tests, 35 distribution tests, the quick installer, the macOS archive checksum, and the extracted package's default-mode control. The 20 independent focused probes passed. Two additional public probes passed for abort with late approval and for a known pending receipt after reload, and the final sandboxed `npm test` suite passed all 82 tests. A profile change also changes the Pi session leaf in the current fixture; the profile case does not isolate those two bindings. No Windows runtime or live T3 verification ran.
+
 ## Installer and model CLI
 
 ### Bundled profile matrix

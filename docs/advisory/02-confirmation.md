@@ -4,6 +4,10 @@
 
 **Goal:** a user can approve one exact question without choosing a model. Start with one explicitly configured `external-research` route and one outstanding consultation per session.
 
+## Current host boundary
+
+Pi RPC delivers a prompt and accepts a matching confirmation response. It does not prove that the complete prompt was shown or that a human responded. The public T3 delegate and capability APIs do not attest read-only or synthetic-workspace confinement; a worktree and approval mode are not substitutes. Validate the exact payload against an offline recorder. Leave production `confirm` unavailable until both guarantees can be enforced; do not fall back to manual dispatch.
+
 ## Work
 
 - [ ] Pin the existing manual behavior in `test/offline.test.mjs`. Reproduce A01/A02: omitted options must not become an explicit reset; absent inherited options must not be presented as known. Test omitted, cleared and explicit values. Exclude virtual `parent` from proactive routing until its effective destination can be pinned.
